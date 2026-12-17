@@ -134,6 +134,8 @@ int  hs_preset_parse_file(const char *path, HsPreset *p, char *err, size_t errn)
 /* Look up a preset by name: first ./presets/NAME.sat, then
  * $XDG_CONFIG_HOME/hurusat/presets/NAME.sat (or ~/.config). */
 int  hs_preset_path(const char *name, char *buf, size_t n);
+/* Write a preset in the .sat text format. Returns 0 on success. */
+int  hs_preset_save_file(const char *path, const HsPreset *p);
 void hs_preset_print(const HsPreset *p, void (*out)(const char *line, void *ud), void *ud);
 
 #ifdef __cplusplus

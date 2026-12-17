@@ -1,0 +1,500 @@
+#include "satmodel.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QStandardPaths>
+#include <QUrl>
+#include <QTextStream>
+
+#include <cmath>
+#include <cstring>
+
+#include "satengine.h"
+
+namespace {
+
+QVariantMap bandToMap(const HsPreset &p, int b)
+{
+    const HsBandParam &bp = p.band[b];
+    float lo = b == 0 ? 20.0f : p.cross_hz[b - 1];
+    float hi = b == p.bands - 1 ? 20000.0f : p.cross_hz[b];
+    QVariantMap m;
+    m.insert(QStringLiteral("index"), b);
+    m.insert(QStringLiteral("style"), bp.style);
+    m.insert(QStringLiteral("styleName"), QString::fromLatin1(hs_style_name(bp.style)));
+    m.insert(QStringLiteral("drive"), (double)bp.drive_db);
+    m.insert(QStringLiteral("mix"), (double)bp.mix);
+    m.insert(QStringLiteral("bass"), (double)bp.bass_db);
+    m.insert(QStringLiteral("mid"), (double)bp.mid_db);
+    m.insert(QStringLiteral("treble"), (double)bp.treble_db);
+    m.insert(QStringLiteral("presence"), (double)bp.pres_db);
+    m.insert(QStringLiteral("level"), (double)bp.level_db);
+    m.insert(QStringLiteral("lo"), (double)lo);
+    m.insert(QStringLiteral("hi"), (double)hi);
+    return m;
+}
+
+}  // namespace
+
+SatModel::SatModel(QObject *parent) : QObject(parent)
+{
+    hs_preset_default(&m_p);
+
+    char path[512];
+    if (hs_shared_default_path(path, sizeof(path)) == 0) {
+        m_sharedPath = QString::fromLocal8Bit(path);
+        m_sh = hs_shared_open(path, 1);
+        if (m_sh) hs_shared_write_params(m_sh, &m_p);
+    }
+
+    m_engine = new SatEngine(this);
+    m_poll.setInterval(33);
+    connect(&m_poll, &QTimer::timeout, this, &SatModel::poll);
+    m_poll.start();
+
+    // Start from the repo's "warm" preset when it is next to the model.
+    if (hs_preset_path("warm", path, sizeof(path)) == 0) {
+        HsPreset p;
+        char err[128];
+        if (hs_preset_parse_file(path, &p, err, sizeof(err)) == 0) {
+            m_p = p;
+            m_loadedPreset = QStringLiteral("warm");
+        } else {
+            hs_preset_default(&m_p);
+        }
+    }
+    m_selected = 0;
+    writeShared();
+}
+
+SatModel::~SatModel()
+{
+    if (m_engine) m_engine->stopEngine();
+    if (m_sh) hs_shared_close(m_sh);
+}
+
+void SatModel::setStatus(const QString &s)
+{
+    if (m_status == s) return;
+    m_status = s;
+    emit statusChanged();
+}
+
+void SatModel::setSelected(int index)
+{
+    if (index < 0) index = 0;
+    if (index >= m_p.bands) index = m_p.bands - 1;
+    if (index == m_selected) return;
+    m_selected = index;
+    emit selectedChanged();
+}
+
+QVariantMap SatModel::selectedBand() const
+{
+    if (m_selected < 0 || m_selected >= m_p.bands) return {};
+    return bandToMap(m_p, m_selected);
+}
+
+QVariantList SatModel::bands() const
+{
+    QVariantList out;
+    for (int b = 0; b < m_p.bands; ++b) out.append(bandToMap(m_p, b));
+    return out;
+}
+
+QVariantList SatModel::cross() const
+{
+    QVariantList out;
+    for (int i = 0; i < HS_MAX_SPLITS; ++i) out.append((double)m_p.cross_hz[i]);
+    return out;
+}
+
+QStringList SatModel::styleNames() const
+{
+    QStringList out;
+    for (int i = 0; i < HS_STYLE_COUNT; ++i)
+        out << QString::fromLatin1(hs_style_name(i));
+    return out;
+}
+
+QString SatModel::descriptor(int style) const
+{
+    return QString::fromLatin1(hs_style_desc(style));
+}
+
+QString SatModel::presetsDir(bool create) const
+{
+    QString base = qEnvironmentVariable("XDG_CONFIG_HOME");
+    if (base.isEmpty()) base = QDir::homePath() + QStringLiteral("/.config");
+    const QString dir = base + QStringLiteral("/hurusat/presets");
+    if (create) QDir().mkpath(dir);
+    return dir;
+}
+
+QStringList SatModel::presets() const
+{
+    QStringList out;
+    const QStringList dirs = {
+        QStringLiteral(HURUSAT_SOURCE_DIR "/presets"),
+        presetsDir(false),
+    };
+    for (const QString &d : dirs) {
+        const QFileInfoList files = QDir(d).entryInfoList(QStringList{QStringLiteral("*.sat")}, QDir::Files);
+        for (const QFileInfo &fi : files) {
+            if (!out.contains(fi.completeBaseName())) out << fi.completeBaseName();
+        }
+    }
+    out.sort();
+    return out;
+}
+
+QString SatModel::sourceLabel() const
+{
+    if (m_source.isEmpty()) return QStringLiteral("test noise");
+    return QFileInfo(m_source).fileName();
+}
+
+QString SatModel::sourceFile() const { return m_source; }
+
+void SatModel::snap()
+{
+    if (!m_editing) m_editBase = m_p;
+}
+
+void SatModel::writeShared()
+{
+    if (m_sh) hs_shared_write_params(m_sh, &m_p);
+}
+
+void SatModel::commit(bool history)
+{
+    if (history && !m_editing) {
+        m_undo.push_back(m_editBase);
+        m_redo.clear();
+        emit historyChanged();
+    }
+    hs_preset_clamp(&m_p);
+    if (m_selected >= m_p.bands) m_selected = m_p.bands - 1;
+    if (m_selected < 0) m_selected = 0;
+    writeShared();
+    emit paramsChanged();
+    emit selectedChanged();
+}
+
+void SatModel::setRawPreset(const HsPreset &p, const QString &name)
+{
+    m_undo.clear();
+    m_redo.clear();
+    m_p = p;
+    hs_preset_clamp(&m_p);
+    m_loadedPreset = name;
+    m_selected = 0;
+    writeShared();
+    emit paramsChanged();
+    emit selectedChanged();
+    emit historyChanged();
+}
+
+void SatModel::beginEdit()
+{
+    if (m_editing) return;
+    m_editing = true;
+    m_editBase = m_p;
+}
+
+void SatModel::endEdit()
+{
+    if (!m_editing) return;
+    m_editing = false;
+    if (std::memcmp(&m_editBase, &m_p, sizeof(HsPreset)) != 0) {
+        m_undo.push_back(m_editBase);
+        m_redo.clear();
+        emit historyChanged();
+    }
+}
+
+void SatModel::undo()
+{
+    if (m_undo.empty()) return;
+    m_redo.push_back(m_p);
+    m_p = m_undo.back();
+    m_undo.pop_back();
+    hs_preset_clamp(&m_p);
+    if (m_selected >= m_p.bands) m_selected = m_p.bands - 1;
+    writeShared();
+    emit paramsChanged();
+    emit selectedChanged();
+    emit historyChanged();
+}
+
+void SatModel::redo()
+{
+    if (m_redo.empty()) return;
+    m_undo.push_back(m_p);
+    m_p = m_redo.back();
+    m_redo.pop_back();
+    hs_preset_clamp(&m_p);
+    if (m_selected >= m_p.bands) m_selected = m_p.bands - 1;
+    writeShared();
+    emit paramsChanged();
+    emit selectedChanged();
+    emit historyChanged();
+}
+
+void SatModel::addBand()
+{
+    if (m_p.bands >= HS_MAX_BANDS) return;
+    snap();
+    const int n = m_p.bands;
+    m_p.band[n] = m_p.band[n - 1]; /* new band copies the last one */
+    if (n == 1) {
+        m_p.cross_hz[0] = 600.0f;
+    } else {
+        /* place the new split an octave above the previous one (inside range) */
+        float f = m_p.cross_hz[n - 2] * 2.5f;
+        if (f > 12000.0f) f = m_p.cross_hz[n - 2] + (12000.0f - m_p.cross_hz[n - 2]) * 0.5f;
+        m_p.cross_hz[n - 1] = f;
+    }
+    m_p.bands = n + 1;
+    m_selected = n;
+    m_loadedPreset.clear();
+    commit(true);
+}
+
+void SatModel::removeBand(int index)
+{
+    if (m_p.bands <= 1 || index < 0 || index >= m_p.bands) return;
+    snap();
+    for (int b = index; b < m_p.bands - 1; ++b) m_p.band[b] = m_p.band[b + 1];
+    for (int s = index; s < HS_MAX_SPLITS - 1; ++s) m_p.cross_hz[s] = m_p.cross_hz[s + 1];
+    m_p.bands--;
+    if (m_selected >= m_p.bands) m_selected = m_p.bands - 1;
+    m_loadedPreset.clear();
+    commit(true);
+}
+
+void SatModel::setBandValue(int index, const QString &key, double value)
+{
+    if (index < 0 || index >= m_p.bands) return;
+    snap();
+    HsBandParam &bp = m_p.band[index];
+    if (key == QLatin1String("drive")) bp.drive_db = (float)value;
+    else if (key == QLatin1String("mix")) bp.mix = (float)value;
+    else if (key == QLatin1String("bass")) bp.bass_db = (float)value;
+    else if (key == QLatin1String("mid")) bp.mid_db = (float)value;
+    else if (key == QLatin1String("treble")) bp.treble_db = (float)value;
+    else if (key == QLatin1String("presence")) bp.pres_db = (float)value;
+    else if (key == QLatin1String("level")) bp.level_db = (float)value;
+    else return;
+    m_loadedPreset.clear();
+    commit(true);
+}
+
+void SatModel::setStyle(int index, int style)
+{
+    if (index < 0 || index >= m_p.bands) return;
+    if (style < 0 || style >= HS_STYLE_COUNT) return;
+    snap();
+    m_p.band[index].style = style;
+    m_loadedPreset.clear();
+    commit(true);
+}
+
+void SatModel::setCross(int index, double hz)
+{
+    if (index < 0 || index >= m_p.bands - 1) return;
+    snap();
+    float lo = index == 0 ? 20.0f : m_p.cross_hz[index - 1] * 1.05f;
+    float hi = index == m_p.bands - 2 ? 20000.0f : m_p.cross_hz[index + 1] / 1.05f;
+    float f = (float)hz;
+    if (f < lo) f = lo;
+    if (f > hi) f = hi;
+    m_p.cross_hz[index] = f;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void SatModel::toggleSolo(int index)
+{
+    snap();
+    m_p.solo = (m_p.solo == index) ? -1 : index;
+    commit(true);
+}
+
+void SatModel::setOversample(int os)
+{
+    snap();
+    m_p.oversample = os;
+    m_loadedPreset.clear();
+    commit(true);
+}
+
+void SatModel::setOutput(double db)
+{
+    snap();
+    m_p.output_db = (float)db;
+    m_loadedPreset.clear();
+    commit(true);
+}
+
+void SatModel::loadPreset(const QString &name)
+{
+    char path[600];
+    HsPreset p;
+    char err[256] = "";
+    if (hs_preset_path(name.toLocal8Bit().constData(), path, sizeof(path)) != 0) {
+        setStatus(QStringLiteral("preset '%1' not found").arg(name));
+        return;
+    }
+    if (hs_preset_parse_file(path, &p, err, sizeof(err)) != 0) {
+        setStatus(QString::fromLocal8Bit(err));
+        return;
+    }
+    snap();
+    m_p = p;
+    m_loadedPreset = name;
+    m_selected = 0;
+    commit(true);
+    setStatus(QStringLiteral("loaded preset '%1'").arg(name));
+}
+
+void SatModel::savePreset(const QString &name)
+{
+    QString clean = name.trimmed();
+    if (clean.isEmpty()) return;
+    clean.replace(QLatin1Char('/'), QLatin1Char('_'));
+    const QString path = presetsDir(true) + QLatin1Char('/') + clean + QStringLiteral(".sat");
+    if (hs_preset_save_file(path.toLocal8Bit().constData(), &m_p) == 0) {
+        m_loadedPreset = clean;
+        emit paramsChanged();
+        emit presetsChanged();
+        setStatus(QStringLiteral("saved %1").arg(path));
+    } else {
+        setStatus(QStringLiteral("could not write %1").arg(path));
+    }
+}
+
+void SatModel::reloadPresets() { emit presetsChanged(); }
+
+void SatModel::play()
+{
+    if (m_playing) return;
+    m_engine->stopEngine();
+    m_engine->setSourceFile(m_source);
+    m_playing = true;
+    m_engine->start();
+    emit playingChanged();
+    setStatus(m_source.isEmpty() ? QStringLiteral("playing test noise")
+                                 : QStringLiteral("playing %1").arg(sourceLabel()));
+}
+
+void SatModel::stop()
+{
+    if (!m_playing) return;
+    m_engine->stopEngine();
+    m_playing = false;
+    emit playingChanged();
+    setStatus(QStringLiteral("stopped"));
+}
+
+void SatModel::togglePlay()
+{
+    if (m_playing) stop();
+    else play();
+}
+
+void SatModel::setSourceFile(const QString &pathIn)
+{
+    QString path = pathIn;
+    if (path.startsWith(QStringLiteral("file://")))
+        path = QUrl(path).toLocalFile();
+    if (path == m_source) return;
+    m_source = path;
+    emit sourceChanged();
+    if (m_playing) {
+        stop();
+        play();
+    }
+}
+
+void SatModel::demoSeed()
+{
+    // A 3-band "crunch" look for --shot without an audio device.
+    HsPreset p;
+    char err[128];
+    char path[600];
+    hs_preset_default(&p);
+    if (hs_preset_path("crunch", path, sizeof(path)) == 0 &&
+        hs_preset_parse_file(path, &p, err, sizeof(err)) == 0) {
+        m_p = p;
+        m_loadedPreset = QStringLiteral("crunch");
+    }
+    hs_preset_clamp(&m_p);
+    m_selected = 1;
+    m_demo = true;
+    makeDemoSpectrum();
+    writeShared();
+    emit paramsChanged();
+    emit selectedChanged();
+}
+
+void SatModel::makeDemoSpectrum()
+{
+    m_specIn.clear();
+    m_specOut.clear();
+    for (int b = 0; b < HS_BINS; ++b) {
+        const double f = hs_bin_freq(b);
+        const double in = -18.0 - 6.0 * log10(f / 100.0) * (f > 100 ? 1 : 0.2)
+                        - 3.0 * sin(b * 0.7);
+        const double outv = in + 6.0 * exp(-pow(log10(f / 1200.0), 2.0) / 0.3) - 1.0;
+        m_specIn.append(in);
+        m_specOut.append(outv);
+    }
+    m_levelIn = -16.0;
+    m_levelOut = -15.2;
+    m_running = true;
+    emit spectrumChanged();
+}
+
+void SatModel::poll()
+{
+    if (!m_sh || m_demo) return;
+    unsigned p1 = __atomic_load_n(&m_sh->pseq, __ATOMIC_ACQUIRE);
+    if (p1 == m_lastPseq) return;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    const int running = m_sh->running;
+    const unsigned long long frames = m_sh->frames;
+    const float li = m_sh->in_level_db, lo = m_sh->out_level_db;
+    float ib[HS_BINS], ob[HS_BINS];
+    std::memcpy(ib, m_sh->in_bins_db, sizeof(ib));
+    std::memcpy(ob, m_sh->out_bins_db, sizeof(ob));
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    unsigned p2 = __atomic_load_n(&m_sh->pseq, __ATOMIC_ACQUIRE);
+    if (p1 != p2) return;
+    m_lastPseq = p1;
+
+    const bool changedRunning = (m_running != (running != 0));
+    m_running = running != 0;
+    m_lastFrames = frames;
+    if (!m_running) {
+        if (m_levelIn > -119.0f || m_levelOut > -119.0f || !m_specIn.isEmpty()) {
+            m_levelIn = m_levelOut = -120.0f;
+            m_specIn.clear();
+            m_specOut.clear();
+            emit spectrumChanged();
+        }
+        return;
+    }
+    m_levelIn = li;
+    m_levelOut = lo;
+    m_specIn.clear();
+    m_specOut.clear();
+    for (int b = 0; b < HS_BINS; ++b) {
+        m_specIn.append((double)ib[b]);
+        m_specOut.append((double)ob[b]);
+    }
+    Q_UNUSED(changedRunning);
+    emit spectrumChanged();
+}

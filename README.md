@@ -3,7 +3,8 @@
 A standalone multiband saturator in the spirit of FabFilter Saturn 2's core
 engine: up to 6 bands split with Linkwitz-Riley crossovers, per-band distortion
 style, drive, mix, tone and level, with selectable oversampling (1–8×).
-Pure C core + CLI; no plugin/daemon yet (this is the "start simple" stage).
+Pure C core + CLI + a Qt6/QML window that plays audio through the DSP live.
+No LADSPA plugin / PipeWire chain yet.
 
 ```
 make
@@ -49,6 +50,36 @@ Not yet (next stages): per-band feedback, per-band dynamics, mid/side,
 slope and linear-phase options, modulation (LFO/EG/EF/matrix), GUI, LADSPA /
 PipeWire chain. Status: ~20 % of one core for 6 bands at 8× realtime on this
 machine (mostly halfband filtering); 4× is roughly half that.
+
+## Window (`hurusat-gui`)
+
+```bash
+bin/gui-build                 # builds in the Qt image (host has no Qt6 -devel)
+bin/gui-test                  # ctest + offscreen render smoke shot
+make install-gui              # hurusat-gui -> ~/.local/bin, desktop entry + icon
+hurusat-gui                   # window; source defaults to generated pink noise
+hurusat-gui --source song.wav --play
+```
+
+- **Canvas** (`SatCanvas.qml`): live in (grey) / out (accent) spectrum from the
+  audio thread, band regions tinted by style family, draggable crossover lines
+  (drag = one undo step), click a region to select the band. Labels show band
+  number + style.
+- **Band panel**: style combo (12 styles with descriptions), knobs for drive,
+  mix %, bass/mid/treble/presence, level; solo and remove.
+- **Header**: preset popup (load/save `.sat`), undo/redo, + band (up to 6),
+  HQ buttons 1×/2×/4×/8×, output slider (−24..+12 dB).
+- **Footer**: play/stop, "open file…" (audio files decoded by ffmpeg, looped),
+  source name, engine state, in/out levels, status line.
+- **Audio thread** (`SatEngine`): reads a source block (ffmpeg pipe or generated
+  pink noise), reads the preset from the shared mmap file (`hs_shared`), runs
+  `hs_process`, publishes in/out spectrum + levels into the same file, and
+  pipes f32 stereo to `paplay --raw --latency-msec=80` (default sink).
+  `HURUSAT_PLAYER=null` runs the thread without an output device (tests);
+  `HURUSAT_PLAYER=/path/script` replaces the writer (used for end-to-end checks).
+- Live editing path: the window writes the preset to `$XDG_RUNTIME_DIR/hurusat-<uid>.shared`
+  under a seqlock; the thread calls `hs_apply()` when the sequence changes.
+  This is the same handoff a LADSPA plugin will use when the chain is added.
 
 ## Presets
 

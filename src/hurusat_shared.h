@@ -1,0 +1,72 @@
+/* hurusat_shared.h - the one definition of the GUI <-> engine state.
+ *
+ * Both sides include this header and map the same file in $XDG_RUNTIME_DIR:
+ *   - the GUI writes the full preset under a seqlock (`seq`);
+ *   - the engine (in-process audio thread now, LADSPA plugin later) reads it
+ *     per block and publishes back the input/output spectrum and levels under
+ *     `pseq`.
+ */
+#ifndef HURUSAT_SHARED_H
+#define HURUSAT_SHARED_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "hurusat_dsp.h"
+
+#define HS_BINS        96
+#define HS_FFT_N       4096
+#define HS_SHARED_MAGIC 0x48535531u /* "HSU1" */
+
+typedef struct {
+    unsigned int magic;
+    int fs;
+
+    /* ---- parameters, written by the GUI under `seq` ---- */
+    volatile unsigned int seq;
+    HsPreset preset;
+
+    /* ---- what the engine is doing, written under `pseq` ---- */
+    volatile unsigned int pseq;
+    int running;
+    unsigned long long frames;
+    float in_level_db, out_level_db;
+    float in_bins_db[HS_BINS];
+    float out_bins_db[HS_BINS];
+} HsShared;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int hs_shared_default_path(char *buf, size_t n);
+HsShared *hs_shared_open(const char *path, int create);
+void hs_shared_close(HsShared *sh);
+int hs_shared_initialised(const HsShared *sh);
+int hs_shared_read_params(const HsShared *sh, HsPreset *out);
+void hs_shared_write_params(HsShared *sh, const HsPreset *p);
+
+/* Print/save a preset in the .sat text format. */
+int hs_preset_save_file(const char *path, const HsPreset *p);
+
+/* Log-spaced spectrum engine (shared by the GUI analyser; no alloc at run). */
+typedef struct {
+    int fs;
+    int fill;
+    float time[HS_FFT_N];
+    float re[HS_FFT_N];
+    float im[HS_FFT_N];
+    float window[HS_FFT_N];
+    float last_db[HS_BINS];
+    int primed;
+} HsSpec;
+
+void hs_spec_init(HsSpec *sp, int fs);
+void hs_spec_reset(HsSpec *sp);
+int  hs_spec_push(HsSpec *sp, const float *mono, int frames, float *bins_db);
+double hs_bin_freq(int b);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

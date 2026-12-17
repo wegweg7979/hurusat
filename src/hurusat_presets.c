@@ -213,3 +213,19 @@ void hs_preset_print(const HsPreset *p, void (*out)(const char *line, void *ud),
         out(line, ud);
     }
 }
+
+static void save_line(const char *line, void *ud)
+{
+    fprintf((FILE *)ud, "%s\n", line);
+}
+
+int hs_preset_save_file(const char *path, const HsPreset *p)
+{
+    if (!path || !p) return -1;
+    HsPreset tmp = *p;
+    hs_preset_clamp(&tmp);
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    hs_preset_print(&tmp, save_line, f);
+    return fclose(f) == 0 ? 0 : -1;
+}

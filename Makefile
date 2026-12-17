@@ -21,7 +21,17 @@ install: all
 	install -Dm755 hurusat $(BINDIR)/hurusat
 	install -Dm644 presets/*.sat $(CONFDIR)/
 
+install-gui: bin/gui-build
+	install -d $(BINDIR) $(DATADIR)/applications $(ICONDIR)
+	install -m 755 build/hurusat-gui $(BINDIR)/hurusat-gui
+	install -m 644 pkgbuild/hurusat-gui.desktop $(DATADIR)/applications/hurusat-gui.desktop
+	install -m 644 pkgbuild/hurusat-gui.svg $(ICONDIR)/hurusat-gui.svg
+
 clean:
 	rm -f hurusat tools/sat_harness
+	rm -rf build
 
-.PHONY: all install clean
+DATADIR   ?= $(PREFIX)/share
+ICONDIR   ?= $(DATADIR)/icons/hicolor/scalable/apps
+
+.PHONY: all install install-gui clean

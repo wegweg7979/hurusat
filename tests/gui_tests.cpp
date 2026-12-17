@@ -1,0 +1,242 @@
+// Model tests: bands, undo, presets, the shared-file handoff, and the audio
+// engine running against a null output (HURUSAT_PLAYER=null).
+#include <QtTest>
+
+#include <QProcess>
+#include <QTemporaryDir>
+
+#include "hurusat_shared.h"
+#include "satmodel.h"
+
+class GuiTests : public QObject
+{
+    Q_OBJECT
+private slots:
+    void init();
+    void cleanup();
+
+    void bandsAndSelect();
+    void clamping();
+    void undoRedo();
+    void editGrouping();
+    void presetRoundTrip();
+    void sharedRoundTrip();
+    void engineTestSource();
+    void engineFileSource();
+
+private:
+    QTemporaryDir *m_tmp = nullptr;
+};
+
+void GuiTests::init()
+{
+    m_tmp = new QTemporaryDir;
+    qputenv("XDG_CONFIG_HOME", (m_tmp->path() + "/config").toUtf8());
+    qputenv("XDG_RUNTIME_DIR", m_tmp->path().toUtf8());
+    qunsetenv("HURUSAT_SHARED");
+    qputenv("HURUSAT_PLAYER", "null");
+}
+
+void GuiTests::cleanup()
+{
+    qunsetenv("HURUSAT_PLAYER");
+    delete m_tmp;
+    m_tmp = nullptr;
+}
+
+static HsPreset threeBands()
+{
+    HsPreset p;
+    hs_preset_default(&p);
+    p.bands = 3;
+    p.cross_hz[0] = 300.0f;
+    p.cross_hz[1] = 2000.0f;
+    p.band[0].style = HS_TUBE_CLEAN;
+    p.band[1].style = HS_AMP_US;
+    p.band[2].style = HS_TAPE_WARM;
+    return p;
+}
+
+void GuiTests::bandsAndSelect()
+{
+    SatModel sat;
+    sat.setRawPreset(threeBands());
+    QCOMPARE(sat.bandCount(), 3);
+    QCOMPARE(sat.selected(), 0);
+    sat.setSelected(2);
+    QCOMPARE(sat.selected(), 2);
+    QCOMPARE(sat.selectedBand().value("styleName").toString(), QStringLiteral("tape_warm"));
+    // region bounds follow the crossovers
+    QVERIFY(qAbs(sat.selectedBand().value("lo").toDouble() - 2000.0) < 0.5);
+    QVERIFY(qAbs(sat.selectedBand().value("hi").toDouble() - 20000.0) < 0.5);
+
+    sat.addBand();
+    QCOMPARE(sat.bandCount(), 4);
+    QCOMPARE(sat.selected(), 3);
+    for (int i = 0; i < 4; ++i) sat.addBand();
+    QCOMPARE(sat.bandCount(), HS_MAX_BANDS);
+    sat.addBand();
+    QCOMPARE(sat.bandCount(), HS_MAX_BANDS);
+
+    sat.removeBand(0);
+    QCOMPARE(sat.bandCount(), HS_MAX_BANDS - 1);
+    sat.removeBand(0);
+    sat.removeBand(0);
+    sat.removeBand(0);
+    sat.removeBand(0);
+    QCOMPARE(sat.bandCount(), 1);
+    sat.removeBand(0);
+    QCOMPARE(sat.bandCount(), 1);
+}
+
+void GuiTests::clamping()
+{
+    SatModel sat;
+    sat.setRawPreset(threeBands());
+    sat.setBandValue(0, "drive", 99.0);
+    QCOMPARE(sat.rawPreset().band[0].drive_db, 36.0f);
+    sat.setBandValue(0, "mix", -3.0);
+    QCOMPARE(sat.rawPreset().band[0].mix, 0.0f);
+    sat.setBandValue(0, "bass", 40.0);
+    QCOMPARE(sat.rawPreset().band[0].bass_db, 15.0f);
+    sat.setStyle(1, HS_DESTROY);
+    QCOMPARE(sat.rawPreset().band[1].style, (int)HS_DESTROY);
+    sat.setOversample(7);
+    QVERIFY(sat.oversample() == 1 || sat.oversample() == 2 || sat.oversample() == 4 ||
+            sat.oversample() == 8);
+    sat.setOutput(99.0);
+    QCOMPARE(sat.outputDb(), 18.0);
+    // crossovers stay ordered: split 0 cannot pass split 1
+    sat.setCross(0, 5000.0);
+    QVERIFY(sat.rawPreset().cross_hz[0] < sat.rawPreset().cross_hz[1]);
+    // solo toggles
+    sat.toggleSolo(1);
+    QCOMPARE(sat.solo(), 1);
+    sat.toggleSolo(1);
+    QCOMPARE(sat.solo(), -1);
+}
+
+void GuiTests::undoRedo()
+{
+    SatModel sat;
+    sat.setRawPreset(threeBands());
+    sat.setBandValue(0, "drive", 20.0);
+    QVERIFY(sat.canUndo());
+    sat.undo();
+    QVERIFY(qAbs(sat.rawPreset().band[0].drive_db - 6.0f) < 0.01f);
+    QVERIFY(sat.canRedo());
+    sat.redo();
+    QVERIFY(qAbs(sat.rawPreset().band[0].drive_db - 20.0f) < 0.01f);
+    sat.addBand();
+    QCOMPARE(sat.bandCount(), 4);
+    sat.undo();
+    QCOMPARE(sat.bandCount(), 3);
+}
+
+void GuiTests::editGrouping()
+{
+    SatModel sat;
+    sat.setRawPreset(threeBands());
+    sat.beginEdit();
+    sat.setBandValue(0, "drive", 10.0);
+    sat.setBandValue(0, "drive", 14.0);
+    sat.setCross(0, 500.0);
+    sat.endEdit();
+    QCOMPARE(sat.rawPreset().band[0].drive_db, 14.0f);
+    sat.undo();
+    QVERIFY(qAbs(sat.rawPreset().band[0].drive_db - 6.0f) < 0.01f);
+    QVERIFY(qAbs(sat.rawPreset().cross_hz[0] - 300.0f) < 0.5f);
+}
+
+void GuiTests::presetRoundTrip()
+{
+    SatModel sat;
+    HsPreset p = threeBands();
+    p.band[1].drive_db = 22.0f;
+    p.band[1].bass_db = -4.5f;
+    p.oversample = 8;
+    p.output_db = -2.0f;
+    sat.setRawPreset(p);
+    sat.savePreset("t1");
+    QVERIFY(sat.presets().contains("t1"));
+    sat.setRawPreset([] { HsPreset d; hs_preset_default(&d); return d; }());
+    QCOMPARE(sat.bandCount(), 1);
+    sat.loadPreset("t1");
+    QCOMPARE(sat.bandCount(), 3);
+    QCOMPARE(sat.oversample(), 8);
+    QCOMPARE(sat.rawPreset().band[1].style, (int)HS_AMP_US);
+    QVERIFY(qAbs(sat.rawPreset().band[1].drive_db - 22.0f) < 0.05f);
+    QVERIFY(qAbs(sat.rawPreset().band[1].bass_db + 4.5f) < 0.05f);
+    QVERIFY(qAbs(sat.rawPreset().output_db + 2.0f) < 0.05f);
+}
+
+void GuiTests::sharedRoundTrip()
+{
+    SatModel sat;
+    HsPreset p = threeBands();
+    p.band[2].style = HS_FOLDBACK;
+    p.band[2].mix = 0.4f;
+    p.oversample = 4;
+    sat.setRawPreset(p);
+    sat.setBandValue(0, "drive", 13.0);
+    HsShared *sh = sat.shared();
+    QVERIFY(sh);
+    HsPreset got;
+    QVERIFY(hs_shared_read_params(sh, &got));
+    QCOMPARE(got.bands, 3);
+    QCOMPARE(got.band[2].style, (int)HS_FOLDBACK);
+    QVERIFY(qAbs(got.band[2].mix - 0.4f) < 0.001f);
+    QCOMPARE(got.oversample, 4);
+    QVERIFY(qAbs(got.band[0].drive_db - 13.0f) < 0.01f);
+    QVERIFY(qAbs(got.cross_hz[0] - 300.0f) < 1.0f);
+}
+
+void GuiTests::engineTestSource()
+{
+    SatModel sat;
+    sat.setRawPreset(threeBands());
+    sat.play();
+    QVERIFY(sat.playing());
+    QTRY_VERIFY_WITH_TIMEOUT(sat.engineRunning(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(sat.spectrumOut().size() == HS_BINS, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(sat.levelIn() > -90.0, 3000);
+    QVERIFY(sat.levelOut() > -90.0);
+    // the engine reads params live: change drive and it must keep running
+    sat.setBandValue(1, "drive", 24.0);
+    QTest::qWait(150);
+    QVERIFY(sat.engineRunning());
+    sat.stop();
+    QVERIFY(!sat.playing());
+    QTRY_VERIFY_WITH_TIMEOUT(!sat.engineRunning(), 3000);
+}
+
+void GuiTests::engineFileSource()
+{
+    // make a 1 s wav with ffmpeg, then play it through the engine
+    const QString raw = m_tmp->path() + "/in.raw";
+    const QString wav = m_tmp->path() + "/in.wav";
+    QFile f(raw);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    for (int i = 0; i < 48000; ++i) {
+        const float v = 0.2f * sinf(2.0f * 3.14159265f * 1000.0f * i / 48000.0f);
+        f.write(reinterpret_cast<const char *>(&v), sizeof(v));
+        f.write(reinterpret_cast<const char *>(&v), sizeof(v));
+    }
+    f.close();
+    QCOMPARE(QProcess::execute("ffmpeg", {"-v", "error", "-y", "-f", "f32le", "-ar", "48000",
+                                          "-ac", "2", "-i", raw, "-c:a", "pcm_s16le", wav}), 0);
+
+    SatModel sat;
+    sat.setRawPreset(threeBands());
+    sat.setSourceFile(wav);
+    QCOMPARE(sat.sourceLabel(), QStringLiteral("in.wav"));
+    sat.play();
+    QTRY_VERIFY_WITH_TIMEOUT(sat.engineRunning(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(sat.levelIn() > -40.0, 4000);
+    QVERIFY(sat.levelOut() > -40.0);
+    sat.stop();
+    QTRY_VERIFY_WITH_TIMEOUT(!sat.engineRunning(), 3000);
+}
+
+QTEST_MAIN(GuiTests)
+#include "gui_tests.moc"

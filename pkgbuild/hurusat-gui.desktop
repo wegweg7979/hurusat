@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=hurusat
+GenericName=Multiband Saturation
+Comment=Multiband distortion and saturation with live spectrum, draggable crossovers and 12 styles
+Exec=hurusat-gui
+Icon=hurusat-gui
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupWMClass=hurusat-gui
+Keywords=saturation;distortion;multiband;tube;tape;amp;audio;
