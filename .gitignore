@@ -1,4 +1,6 @@
 build/
 hurusat
+hurusat.so
 tools/sat_harness
+tools/hs_host_check
 *.o

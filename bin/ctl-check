@@ -1,0 +1,72 @@
+#!/bin/sh
+# bin/ctl-check - does hurusat-ctl behave as documented, without touching the
+# live session? Everything runs with HURUSAT_CTL_DRYRUN=1 in a throwaway tree:
+# the config and state files are written for real, session commands printed.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+fail=0
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+export HOME="$tmp/home"
+export XDG_CONFIG_HOME="$tmp/config"
+export XDG_STATE_HOME="$tmp/state"
+export HURUSAT_CTL_DRYRUN=1
+export HURUSAT_CTL_TARGET=dryrun.sink
+mkdir -p "$HOME/.local/bin" "$HOME/.local/lib/ladspa"
+cp "$root/bin/hurusat-ctl" "$HOME/.local/bin/hurusat-ctl"
+cp "$root/hurusat" "$HOME/.local/bin/hurusat"
+cp "$root/hurusat.so" "$HOME/.local/lib/ladspa/hurusat.so"
+ctl="$HOME/.local/bin/hurusat-ctl"
+conf="$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hurusat-sink.conf"
+
+ok()  { echo "PASS  $*"; }
+bad() { echo "FAIL  $*"; fail=1; }
+
+out=$("$ctl" on 2>&1) || bad "on failed: $out"
+echo "$out" | grep -q 'reset-failed pipewire.service' \
+    && ok "a restart flushes the systemd start-limit counter first" \
+    || bad "a restart does not reset-failed the units"
+[ -f "$conf" ] || bad "on wrote no config"
+if [ -f "$conf" ]; then
+    echo "$out" | grep -q 'restarting PipeWire' || bad "on did not restart the session"
+    [ "$(cat "$XDG_STATE_HOME/hurusat/target")" = dryrun.sink ] || bad "on stored the wrong target"
+    grep -Eq 'node\.target[[:space:]]*=[[:space:]]*"dryrun\.sink"' "$conf" \
+        && ok "on attaches the chain to the hardware sink" \
+        || bad "on did not attach the chain to the target"
+    grep -q 'label  = hurusat_sat' "$conf" && grep -q 'node.name        = "hurusat.sink"' "$conf" \
+        && ok "the emitted config names the LADSPA class and chain node" \
+        || bad "emitted config is missing the class label or sink node"
+fi
+
+out=$("$ctl" use 2>&1) || bad "use failed: $out"
+echo "$out" | grep -q 'dry-run: wpctl set-default' \
+    && ok "use routes the default sink (dry-run)" \
+    || bad "use printed: $out"
+
+out=$("$ctl" unuse 2>&1) || bad "unuse failed: $out"
+echo "$out" | grep -q 'default sink -> dryrun.sink' \
+    && ok "unuse restores the hardware sink (dry-run)" \
+    || bad "unuse printed: $out"
+
+out=$("$ctl" off 2>&1) || bad "off failed: $out"
+[ -f "$conf" ] && bad "off left the config behind"
+[ -f "$conf" ] || ok "off removes the config"
+
+out=$("$ctl" on --no-restart 2>&1) || bad "on --no-restart failed: $out"
+echo "$out" | grep -q 'restarting PipeWire' && bad "--no-restart restarted the session"
+[ -f "$conf" ] && ok "--no-restart writes the config and leaves the session alone"
+
+if "$ctl" on --bogus >/dev/null 2>&1; then
+    bad "an unknown option was accepted"
+else
+    ok "an unknown option is rejected"
+fi
+
+out=$("$ctl" status 2>&1) || bad "status failed: $out"
+echo "$out" | grep -q 'plugin:   ' || bad "status missing plugin line"
+echo "$out" | grep -q 'target:   dryrun.sink' && ok "status reports state" || bad "status printed: $out"
+
+[ "$fail" = 0 ] && echo "all ctl checks passed"
+exit $fail

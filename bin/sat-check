@@ -71,3 +71,13 @@ assert 0.01 < peak < 8.0
 PY
 
 echo "all CLI checks passed"
+
+echo "== LADSPA host wrapper (bit-identical, live edit, bypass, meters)"
+make -j"$(nproc)" hurusat.so tools/hs_host_check >/dev/null
+./tools/hs_host_check ./hurusat.so
+
+echo "== PipeWire config against a private host (port map, controls)"
+bash bin/chain-check
+
+echo "== hurusat-ctl dry run"
+bash bin/ctl-check

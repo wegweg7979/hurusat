@@ -3,18 +3,20 @@
 A standalone multiband saturator in the spirit of FabFilter Saturn 2's core
 engine: up to 6 bands split with Linkwitz-Riley crossovers, per-band distortion
 style, drive, mix, tone and level, with selectable oversampling (1–8×).
-Pure C core + CLI + a Qt6/QML window that plays audio through the DSP live.
-No LADSPA plugin / PipeWire chain yet.
+Pure C core + CLI + LADSPA plugin + PipeWire chain + a Qt6/QML window that plays
+audio through the DSP live.
 
 ```
 make
+make install                # hurusat + hurusat.so -> ~/.local, ctl + presets
 ./hurusat --list-models
 ./hurusat --preset warm in.wav out.wav
 ./hurusat --raw --rate 48000 --style amp_uk --drive 18 --bands 3 \
-          --cross 400,3500 --tone 2,0,2,3 < in.raw > out.raw
+          --cross 400,3500 --tone 0,0,0,0 < in.raw > out.raw
 ./hurusat --print-config --preset crunch
+./hurusat --emit-conf --plugin "$HOME/.local/lib/ladspa/hurusat.so" --target SINK
+hurusat-ctl on              # PipeWire filter chain (restarts audio ~2 s)
 bash bin/sat-check          # numeric verification (see below)
-make install                # hurusat -> ~/.local/bin, presets -> ~/.config/hurusat
 ```
 
 ## What it does
@@ -47,9 +49,40 @@ split (LR4 tree, phase-aligned with LR4 allpasses)
   not comb and the level is identical across oversampling factors.
 
 Not yet (next stages): per-band feedback, per-band dynamics, mid/side,
-slope and linear-phase options, modulation (LFO/EG/EF/matrix), GUI, LADSPA /
-PipeWire chain. Status: ~20 % of one core for 6 bands at 8× realtime on this
-machine (mostly halfband filtering); 4× is roughly half that.
+slope and linear-phase options, modulation (LFO/EG/EF/matrix). Status: ~20 % of
+one core for 6 bands at 8× realtime on this machine (mostly halfband filtering);
+4× is roughly half that.
+
+## PipeWire chain (`hurusat.so`, `hurusat-ctl`)
+
+The LADSPA plugin (`src/hurusat_ladspa.c`) is a stereo class `hurusat_sat`
+(id 22001, MIT) with 2 audio in, 2 audio out and one `Bypass` control port.
+Everything else rides the shared mmap file the window already uses:
+
+- the window (or any writer) puts the full `HsPreset` in
+  `$XDG_RUNTIME_DIR/hurusat-<uid>.shared` under `seq`;
+- the plugin snapshots it at the top of every `run()` and calls `hs_apply()`
+  when the sequence changed — so dragging a band, changing a style or
+  crossover in the window while audio plays takes effect on the next block,
+  with no PipeWire restart and no config rewrite;
+- the plugin publishes in/out spectrum bins, levels, the frame counter and the
+  `running` flag back into the same file, so the window's analyser shows the
+  audio the chain actually processed. When no audio flows the last published
+  meter stays stale (the same caveat as the standalone engine).
+
+`hurusat-ctl on|off|use|unuse|retarget|status`: `on` writes
+`~/.config/pipewire/pipewire.conf.d/90-hurusat-sink.conf` from
+`hurusat --emit-conf`, restarts `pipewire`/`pipewire-pulse`/`wireplumber`
+(reset-failed first + 2.1 s cadence floor, then verifies all three are active),
+and routes the default sink through the `hurusat.sink` node; `off` removes the
+config and restores the hardware sink. `HURUSAT_CTL_DRYRUN=1` tests the script
+without touching the session. Plugin goes to `~/.local/lib/ladspa/hurusat.so`.
+
+When the chain is enabled, use `hurusat-gui` as the editor for it: the preset
+edits apply live and the spectrum is the chain's. Do not press Play in the
+window while the chain is enabled — that starts the standalone preview engine
+(its own ffmpeg → paplay sink), which would be processed a second time by the
+chain. Standalone preview is for the chain-off case.
 
 ## Window (`hurusat-gui`)
 
@@ -116,3 +149,19 @@ plus `--bands N --cross f1,f2,.. --oversample N --solo N --output dB`.
 - extreme drive 36 dB, 6 bands, ±1.5 noise: all outputs finite, peak 2.7
 
 CLI checks cover preset parsing, `--raw`, and an ffmpeg wav→wav round-trip.
+
+Plugin/chain checks in the same script:
+
+- `tools/hs_host_check` loads `hurusat.so` the way a LADSPA host does: 5 ports
+  in order, output bit-identical to the standalone CLI on the same preset
+  (0 differing samples), a live preset edit through the shared file steps the
+  output by exactly −9.000 dB on the next block, bypass is sample-transparent,
+  the shared meter publishes running/frames/levels/96 spectrum bins, and
+  deactivate clears the running flag (15 checks)
+- `bin/chain-check` runs a private PipeWire daemon (own runtime dir, no session)
+  with the `--emit-conf` output: every control accepted, `Bypass` mapped as
+  control 0, audio ports 0/1 in and 2/3 out
+- `bin/ctl-check` drives `hurusat-ctl` with `HURUSAT_CTL_DRYRUN=1` in a
+  throwaway HOME: on/off/use/unuse/--no-restart/status/unknown-option, config
+  written with the target and class label, systemd counter flushed before a
+  restart

@@ -4,22 +4,39 @@ LDLIBS ?= -lm
 
 PREFIX    ?= $(HOME)/.local
 BINDIR    ?= $(PREFIX)/bin
+LADSPADIR ?= $(PREFIX)/lib/ladspa
 CONFDIR   ?= $(HOME)/.config/hurusat/presets
 
 SRC  = src/hurusat_dsp.c src/hurusat_models.c src/hurusat_presets.c
 HDRS = src/hurusat_dsp.h
 
-all: hurusat tools/sat_harness
+all: hurusat hurusat.so tools/sat_harness
 
 hurusat: src/hurusat_cli.c $(SRC) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ src/hurusat_cli.c $(SRC) $(LDLIBS)
 
+hurusat.so: src/hurusat_ladspa.c $(SRC) src/hurusat_shared.c $(HDRS) \
+            src/hurusat_shared.h src/ladspa_min.h
+	$(CC) $(CFLAGS) -fPIC -shared -o $@ src/hurusat_ladspa.c $(SRC) \
+	    src/hurusat_shared.c $(LDLIBS)
+
 tools/sat_harness: tools/sat_harness.c $(SRC) $(HDRS)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/sat_harness.c $(SRC) $(LDLIBS)
 
+# Loads hurusat.so the way PipeWire does and proves the wrapper: output is
+# bit-identical to the standalone core, bypass is transparent, a live preset
+# edit through the shared file takes effect, and the meters move.
+tools/hs_host_check: tools/hs_host_check.c $(SRC) src/hurusat_shared.c \
+                     $(HDRS) src/hurusat_shared.h src/ladspa_min.h
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/hs_host_check.c $(SRC) \
+	    src/hurusat_shared.c -ldl $(LDLIBS)
+
 install: all
 	install -Dm755 hurusat $(BINDIR)/hurusat
-	install -Dm644 presets/*.sat $(CONFDIR)/
+	install -Dm755 hurusat.so $(LADSPADIR)/hurusat.so
+	install -Dm755 bin/hurusat-ctl $(BINDIR)/hurusat-ctl
+	mkdir -p $(CONFDIR)
+	install -m 644 presets/*.sat $(CONFDIR)/
 
 install-gui: bin/gui-build
 	install -d $(BINDIR) $(DATADIR)/applications $(ICONDIR)
@@ -28,7 +45,7 @@ install-gui: bin/gui-build
 	install -m 644 pkgbuild/hurusat-gui.svg $(ICONDIR)/hurusat-gui.svg
 
 clean:
-	rm -f hurusat tools/sat_harness
+	rm -f hurusat hurusat.so tools/sat_harness tools/hs_host_check
 	rm -rf build
 
 DATADIR   ?= $(PREFIX)/share

@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# hurusat-ctl - turn the hurusat PipeWire filter chain on or off.
+#
+#   hurusat-ctl on [--target NAME] [--no-restart]
+#   hurusat-ctl off
+#   hurusat-ctl use | unuse         # route (or stop routing) the default sink
+#   hurusat-ctl retarget [--target NAME]
+#   hurusat-ctl status
+#
+# sink mode: all audio played to the "hurusat saturation" sink runs through the
+# saturator; preset edits from the window go through the shared state file, so
+# no restart is needed to drag a band or change a style.
+#
+# HURUSAT_CTL_DRYRUN=1 prints the session commands instead of running them.
+set -uo pipefail
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pipewire/pipewire.conf.d"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/hurusat"
+CONF="$CONF_DIR/90-hurusat-sink.conf"
+PLUGIN="$HOME/.local/lib/ladspa/hurusat.so"
+BIN="$HOME/.local/bin/hurusat"
+DRYRUN="${HURUSAT_CTL_DRYRUN:-0}"
+mkdir -p "$STATE_DIR"
+
+die() { echo "hurusat-ctl: $*" >&2; exit 1; }
+need() { [ -x "$1" ] || die "missing $1 (run 'make install' first)"; }
+
+session_cmd() {
+    if [ "$DRYRUN" = 1 ]; then
+        echo "dry-run: $*"
+        return 0
+    fi
+    "$@"
+}
+
+# systemd rations starts per unit (StartLimitBurst=5 in 10 s, manual starts
+# included): flush the counter before every restart and keep a cadence floor.
+RESTART_UNITS="pipewire.service pipewire-pulse.service wireplumber.service"
+RESTART_GAP_MS=2100
+
+wait_for_restart_slot() {
+    local stamp="$STATE_DIR/restart.stamp" now last gap need
+    now=$(date +%s%N)
+    last=$(cat "$stamp" 2>/dev/null || echo 0)
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    if [ "$last" -gt 0 ]; then
+        gap=$(( (now - last) / 1000000 ))
+        if [ "$gap" -lt "$RESTART_GAP_MS" ]; then
+            need=$(( RESTART_GAP_MS - gap ))
+            echo "waiting ${need} ms: two changes closer than that are a start burst"
+            [ "$DRYRUN" = 1 ] || sleep "$(printf '%d.%03d' $((need / 1000)) $((need % 1000)))"
+        fi
+    fi
+    echo "$now" > "$stamp"
+}
+
+restart_pw() {
+    echo "restarting PipeWire (audio drops for ~2 s)"
+    if [ "$DRYRUN" = 1 ]; then
+        echo "dry-run: systemctl --user reset-failed $RESTART_UNITS"
+        wait_for_restart_slot
+        echo "dry-run: systemctl --user restart $RESTART_UNITS"
+        return 0
+    fi
+    systemctl --user reset-failed $RESTART_UNITS >/dev/null 2>&1 || true
+    wait_for_restart_slot
+    if ! systemctl --user restart $RESTART_UNITS; then
+        systemctl --user reset-failed $RESTART_UNITS >/dev/null 2>&1 || true
+        systemctl --user restart $RESTART_UNITS || die "PipeWire did not restart (rc $?); check: systemctl --user status pipewire"
+    fi
+    sleep 1.5
+    for u in $RESTART_UNITS; do
+        systemctl --user is-active --quiet "$u" || die "$u is not running after the restart, so sound will not come back on its own. Fix with: systemctl --user reset-failed $RESTART_UNITS && systemctl --user restart $RESTART_UNITS"
+    done
+}
+
+hw_sink_name() {
+    # A dry run must not read or write the live session's sink names: it tests
+    # the script, not this machine's audio.
+    if [ "$DRYRUN" = 1 ]; then
+        printf '%s' "${HURUSAT_CTL_TARGET:-dryrun.sink}"
+        return 0
+    fi
+    local n
+    n=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')
+    case "$n" in hurusat*) n="" ;; esac
+    if [ -z "$n" ]; then
+        n=$(pactl list short sinks 2>/dev/null | awk '$2 !~ /^hurusat/ {print $2; exit}')
+    fi
+    printf '%s' "$n"
+}
+
+write_conf() {
+    local target="$1"
+    mkdir -p "$CONF_DIR" || die "cannot create $CONF_DIR"
+    "$BIN" --emit-conf --plugin "$PLUGIN" --target "$target" > "$CONF" || die "could not write $CONF"
+    echo "$target" > "$STATE_DIR/target"
+    echo "wrote $CONF"
+}
+
+set_default_sink() {
+    if [ "$DRYRUN" = 1 ]; then
+        session_cmd wpctl set-default hurusat.sink
+        return 0
+    fi
+    local id
+    id=$(pactl list short sinks 2>/dev/null | awk '$2 ~ /^hurusat/ {print $1; exit}')
+    if [ -n "$id" ]; then
+        session_cmd wpctl set-default "$id" && echo "default sink -> hurusat (id $id)"
+    else
+        echo "warning: hurusat sink not found; audio not routed through it" >&2
+    fi
+    pactl list short sink-inputs 2>/dev/null | awk '{print $1}' | while read -r i; do
+        session_cmd pactl move-sink-input "$i" "$id" >/dev/null 2>&1 || true
+    done
+}
+
+restore_default() {
+    local n
+    if [ "$DRYRUN" = 1 ]; then
+        n=$(cat "$STATE_DIR/target" 2>/dev/null || printf '%s' "${HURUSAT_CTL_TARGET:-dryrun.sink}")
+    else
+        n=$(hw_sink_name)
+    fi
+    [ -n "$n" ] || return 0
+    session_cmd wpctl set-default "$n" >/dev/null && echo "default sink -> $n"
+}
+
+cmd=${1:-status}; shift || true
+target_opt="" norestart=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --target) target_opt="${2:-}"; shift 2 ;;
+        --no-restart) norestart=1; shift ;;
+        -*) die "unknown option $1" ;;
+        *) die "unknown argument $1" ;;
+    esac
+done
+
+case "$cmd" in
+on)
+    need "$BIN"; need "$PLUGIN"
+    target="$target_opt"
+    if [ -z "$target" ]; then
+        target=$(hw_sink_name)
+        [ -n "$target" ] || die "no hardware sink found to attach to"
+    fi
+    write_conf "$target"
+    if [ "$norestart" = 1 ]; then
+        echo "config installed; it takes effect when PipeWire next starts"
+        echo "afterwards route audio with: hurusat-ctl use"
+        exit 0
+    fi
+    restart_pw
+    set_default_sink
+    echo "hurusat chain enabled (target: $target)"
+    ;;
+off)
+    rm -f "$CONF"
+    echo "removed hurusat config"
+    restart_pw
+    restore_default
+    ;;
+use)
+    if [ "$DRYRUN" != 1 ] && \
+       ! pactl list short sinks 2>/dev/null | awk '$2 ~ /^hurusat/ {found=1} END {exit !found}'; then
+        die "hurusat sink is not in the graph yet (restart PipeWire or log in again)"
+    fi
+    set_default_sink
+    ;;
+unuse)
+    restore_default
+    ;;
+retarget)
+    t="${target_opt:-$(hw_sink_name)}"
+    [ -n "$t" ] || die "no hardware sink found"
+    write_conf "$t"
+    restart_pw; set_default_sink
+    ;;
+status)
+    echo "plugin:   $([ -f "$PLUGIN" ] && echo "$PLUGIN" || echo MISSING)"
+    echo "binary:   $([ -x "$BIN" ] && echo "$BIN" || echo MISSING)"
+    echo "conf:     $([ -f "$CONF" ] && echo "$CONF" || echo '(none)')"
+    echo "target:   $(cat "$STATE_DIR/target" 2>/dev/null || echo '(unset)')"
+    echo "nodes:    $(pactl list short sinks 2>/dev/null | awk '$2 ~ /^hurusat/ {printf "%s ", $2}')"
+    echo "default:  $(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')"
+    echo "routed:   $(case "$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')" in hurusat*) echo yes ;; *) echo no ;; esac)"
+    ;;
+*)
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

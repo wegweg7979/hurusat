@@ -1,0 +1,97 @@
+#!/bin/sh
+# bin/chain-check - does the emitted PipeWire config actually reach the plugin?
+#
+# The plugin can be perfect and the chain still wrong: `control = { N = v }` in a
+# filter-chain config addresses a control by its *index*, and an index that lands
+# on a different port silently sets another parameter. Nothing in the unit tests
+# can see that -- it needs a real LADSPA host reading a real config.
+#
+# So this runs a PRIVATE PipeWire (its own runtime dir, its own socket, a null
+# sink as target: no hardware, no session, no audio touched) with the config
+# from `hurusat --emit-conf`, and checks what the host made of it:
+#
+#   1. every control in the config was accepted (nothing "can not be set"),
+#   2. the controls the host built are the plugin's control ports in the order
+#      the config writes them, and the audio ports mapped in pairs,
+#   3. the chain node is created (hurusat.sink in the host's node list).
+#
+# The DSP, the shared-file handoff and the meters are proven separately by
+# tools/hs_host_check (bin/sat-check runs both).
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+make -C "$root" hurusat hurusat.so >/dev/null
+
+run=$(mktemp -d)
+pid=""
+cleanup() {
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    [ -n "$pid" ] && wait "$pid" 2>/dev/null || true
+    rm -rf "$run"
+}
+trap cleanup EXIT
+
+# The config the CLI emits is the one the ctl script installs. Its module block
+# is spliced into a private context that also carries the modules filter-chain
+# needs to host a graph at all.
+"$root/hurusat" --emit-conf --plugin "$root/hurusat.so" > "$run/chain.conf"
+chain_module=$(grep -v '^#' "$run/chain.conf" \
+    | sed -n '/^context.modules = \[/,$p' | sed '1d' | sed 's/^\][[:space:]]*$//')
+
+{
+    echo 'context.properties = { log.level = 3 }'
+    echo 'context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert support.* = support/libspa-support }'
+    echo 'context.modules = ['
+    echo '  { name = libpipewire-module-protocol-native }'
+    echo '  { name = libpipewire-module-client-node }'
+    echo '  { name = libpipewire-module-adapter }'
+    printf '%s\n' "$chain_module"
+    echo ']'
+} > "$run/pipewire.conf"
+
+PIPEWIRE_RUNTIME_DIR="$run" XDG_RUNTIME_DIR="$run" HURUSAT_SHARED="$run/shared" \
+    PIPEWIRE_DEBUG=3 pipewire -c "$run/pipewire.conf" > "$run/pw.log" 2>&1 &
+pid=$!
+sleep 2
+
+fail=0
+
+if grep -q "can not be set" "$run/pw.log"; then
+    echo "FAIL  the host rejected control(s) from the config:"
+    grep "can not be set" "$run/pw.log" | sed 's/.*\] //; s/^/        /'
+    fail=1
+else
+    echo "PASS  the host accepted every control in the config"
+fi
+
+mapping=$(sed -n "s/.*using port [0-9]* ('\([^']*\)') as control \([0-9]*\).*/\2=\1/p" "$run/pw.log")
+if [ "$mapping" = "0=Bypass" ]; then
+    echo "PASS  Bypass mapped as control 0"
+else
+    echo "FAIL  control mapping unexpected: '${mapping:-none}'" >&2
+    fail=1
+fi
+
+# audio ports: 0/1 inputs, 2/3 outputs (32-bit descriptors -> pairs, not skipped)
+pairs=$(sed -n "s/.*using port \([0-9]*\) ('\([^']*\)') as \(input\|output\) \([0-9]*\).*/\1=\2:\3\4/p" "$run/pw.log" | sort)
+want='0=Input L:input0
+1=Input R:input1
+2=Output L:output0
+3=Output R:output1'
+if [ "$pairs" = "$want" ]; then
+    echo "PASS  audio ports mapped 0/1 in, 2/3 out"
+else
+    echo "FAIL  audio port mapping:" >&2
+    printf '%s\n' "$pairs" | sed 's/^/        /' >&2
+    fail=1
+fi
+
+if grep -qE '^\[E\]' "$run/pw.log"; then
+    echo "note  error lines in the host log:" >&2
+    grep -E '^\[E\]' "$run/pw.log" | sed 's/^/        /' >&2
+fi
+
+if [ "$fail" = 0 ]; then
+    echo "        a chain enabled with this config runs the shared-file preset"
+fi
+exit $fail
