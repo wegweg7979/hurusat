@@ -99,6 +99,28 @@ void GuiTests::clamping()
     QCOMPARE(sat.rawPreset().band[0].mix, 0.0f);
     sat.setBandValue(0, "bass", 40.0);
     QCOMPARE(sat.rawPreset().band[0].bass_db, 15.0f);
+    // feedback + dynamics keys and their clamps
+    sat.setBandValue(0, "feedback", 1.5);
+    QCOMPARE(sat.rawPreset().band[0].feedback, 0.95f);
+    sat.setBandValue(0, "feedback", -0.2);
+    QCOMPARE(sat.rawPreset().band[0].feedback, 0.0f);
+    sat.setBandValue(0, "fb_freq", 90000.0);
+    QCOMPARE(sat.rawPreset().band[0].fb_freq_hz, 8000.0f);
+    sat.setBandValue(0, "dyn", 3.0);
+    QCOMPARE(sat.rawPreset().band[0].dyn, 1.0f);
+    sat.setBandValue(0, "dyn", -3.0);
+    QCOMPARE(sat.rawPreset().band[0].dyn, -1.0f);
+    sat.setBandValue(0, "dyn_thresh", -99.0);
+    QCOMPARE(sat.rawPreset().band[0].dyn_thresh_db, -60.0f);
+    sat.setBandValue(0, "dyn_att", 0.01);
+    QCOMPARE(sat.rawPreset().band[0].dyn_attack_ms, 0.5f);
+    sat.setBandValue(0, "dyn_rel", 99999.0);
+    QCOMPARE(sat.rawPreset().band[0].dyn_release_ms, 2000.0f);
+    QCOMPARE(sat.selectedBand().value("dyn").toDouble(), -1.0);
+    sat.setBandValue(0, "dyn", 0.4);
+    sat.setBandValue(0, "feedback", 0.5);
+    QVERIFY(qAbs(sat.selectedBand().value("dyn").toDouble() - 0.4) < 1e-6);
+    QVERIFY(qAbs(sat.selectedBand().value("feedback").toDouble() - 0.5) < 1e-6);
     sat.setStyle(1, HS_DESTROY);
     QCOMPARE(sat.rawPreset().band[1].style, (int)HS_DESTROY);
     sat.setOversample(7);

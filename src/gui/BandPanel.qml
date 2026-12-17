@@ -116,6 +116,55 @@ Rectangle {
                 onEdited: function(v) { panel.sat.setBandValue(panel.band.index, "mix", v / 100) }
             }
             Knob {
+                objectName: "feedbackKnob"
+                label: "Feedback"; unit: "%"
+                from: 0; to: 95; decimals: 0
+                value: panel.val("feedback") * 100
+                onEdited: function(v) { panel.sat.setBandValue(panel.band.index, "feedback", v / 100) }
+            }
+            Knob {
+                objectName: "fbFreqKnob"
+                label: "FB Freq"; unit: "Hz"
+                from: 80; to: 8000; logScale: true; decimals: 0
+                value: panel.val("fb_freq")
+                onEdited: function(v) { panel.sat.setBandValue(panel.band.index, "fb_freq", v) }
+            }
+            Knob {
+                objectName: "dynKnob"
+                label: "Dynamics"; unit: "%"
+                from: -100; to: 100; decimals: 0
+                value: panel.val("dyn") * 100
+                onEdited: function(v) { panel.sat.setBandValue(panel.band.index, "dyn", v / 100) }
+            }
+            Knob {
+                objectName: "dynThreshKnob"
+                label: "Dyn Thr"; unit: "dB"
+                from: -60; to: 0; decimals: 1
+                value: panel.val("dyn_thresh")
+                onEdited: function(v) { panel.sat.setBandValue(panel.band.index, "dyn_thresh", v) }
+            }
+            Knob {
+                objectName: "dynAttKnob"
+                label: "Attack"; unit: "ms"
+                from: 0.5; to: 100; logScale: true; decimals: 1
+                value: panel.val("dyn_att")
+                onEdited: function(v) { panel.sat.setBandValue(panel.band.index, "dyn_att", v) }
+            }
+            Knob {
+                objectName: "dynRelKnob"
+                label: "Release"; unit: "ms"
+                from: 5; to: 2000; logScale: true; decimals: 0
+                value: panel.val("dyn_rel")
+                onEdited: function(v) { panel.sat.setBandValue(panel.band.index, "dyn_rel", v) }
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 2
+            visible: panel.hasBand
+
+            Knob {
                 objectName: "bassKnob"
                 label: "Bass"; unit: "dB"
                 from: -15; to: 15; decimals: 1

@@ -134,7 +134,7 @@ ApplicationWindow {
         BandPanel {
             objectName: "bandPanel"
             Layout.fillWidth: true
-            Layout.preferredHeight: 156
+            Layout.preferredHeight: 286
             Layout.leftMargin: 8
             Layout.rightMargin: 8
             Layout.bottomMargin: 6

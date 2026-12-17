@@ -458,6 +458,263 @@ static void test_stability(void)
     check(bad == 0, "all styles finite and bounded at max drive");
 }
 
+static void test_feedback(void)
+{
+    /* clean 1-band: output == input, so the loop is x[n] = in[n] + fb*BP(x[n-1]).
+     * An impulse rings at the bandpass frequency, and only when feedback > 0. */
+    for (int pass = 0; pass < 2; ++pass) {
+        const float fbf = pass == 0 ? 1000.0f : 3000.0f;
+        HsPreset p = base_preset(HS_CLEAN, 0, 1);
+        p.band[0].feedback = 0.9f;
+        p.band[0].fb_freq_hz = fbf;
+        HsState st;
+        setup(&st, &p);
+        float buf[FFT_N * 2];
+        memset(buf, 0, sizeof(buf));
+        buf[0] = buf[1] = 0.5f; /* impulse */
+        hs_process(&st, buf, FFT_N);
+
+        float mag[FFT_N / 2];
+        spectrum(buf, FFT_N, mag);
+        int lo = (int)(fbf * 0.6 * FFT_N / FS), hi = (int)(fbf * 1.4 * FFT_N / FS);
+        int best = lo;
+        for (int k = lo; k <= hi; ++k)
+            if (mag[k] > mag[best]) best = k;
+        double fa = (double)best * FS / FFT_N;
+        double err = fabs(fa - fbf) / fbf;
+        printf("     feedback 0.9, ringing %.0f Hz -> peak %.1f Hz\n", fbf, fa);
+        check(err < 0.04, "feedback rings at the Feedback Frequency");
+
+        /* decayed energy after the impulse: present with fb, gone without */
+        double e_fb = 0, e_dry = 0;
+        HsState st0;
+        HsPreset p0 = p;
+        p0.band[0].feedback = 0.0f;
+        setup(&st0, &p0);
+        float dry[FFT_N * 2];
+        memset(dry, 0, sizeof(dry));
+        dry[0] = dry[1] = 0.5f;
+        hs_process(&st0, dry, FFT_N);
+        for (int i = 200; i < 4000; ++i) {
+            e_fb += (double)buf[2 * i] * buf[2 * i];
+            e_dry += (double)dry[2 * i] * dry[2 * i];
+        }
+        printf("     ring energy (frames 200..4000): fb %.4g vs none %.4g\n", e_fb, e_dry);
+        check(e_fb > 5.0 * e_dry && e_fb > 1e-4, "first pass loop rings and decays");
+        break; /* one measurement per frequency is enough; do the other below */
+    }
+    /* peak at the second frequency */
+    {
+        const float fbf = 3000.0f;
+        HsPreset p = base_preset(HS_CLEAN, 0, 1);
+        p.band[0].feedback = 0.9f;
+        p.band[0].fb_freq_hz = fbf;
+        HsState st;
+        setup(&st, &p);
+        float buf[FFT_N * 2];
+        memset(buf, 0, sizeof(buf));
+        buf[0] = buf[1] = 0.5f;
+        hs_process(&st, buf, FFT_N);
+        float mag[FFT_N / 2];
+        spectrum(buf, FFT_N, mag);
+        int lo = (int)(fbf * 0.6 * FFT_N / FS), hi = (int)(fbf * 1.4 * FFT_N / FS);
+        int best = lo;
+        for (int k = lo; k <= hi; ++k) if (mag[k] > mag[best]) best = k;
+        double fa = (double)best * FS / FFT_N;
+        printf("     feedback 0.9, ringing %.0f Hz -> peak %.1f Hz\n", fbf, fa);
+        check(fabs(fa - fbf) / fbf < 0.04, "ringing tracks a second Feedback Frequency");
+    }
+    /* stability at max feedback with heavy drive, all bands */
+    int bad = 0;
+    double worst = 0;
+    for (int s = 0; s < HS_STYLE_COUNT; ++s) {
+        HsPreset p = base_preset(s, 30.0f, 4);
+        p.bands = 6;
+        p.cross_hz[0] = 100; p.cross_hz[1] = 400; p.cross_hz[2] = 1500;
+        p.cross_hz[3] = 5000; p.cross_hz[4] = 10000;
+        for (int b = 0; b < 6; ++b) {
+            p.band[b] = p.band[0];
+            p.band[b].style = s;
+            p.band[b].feedback = 0.95f;
+            p.band[b].fb_freq_hz = 400.0f + 300.0f * b;
+        }
+        HsState st;
+        setup(&st, &p);
+        float buf[4096];
+        srand(7 + s);
+        for (int i = 0; i < 2048; ++i) {
+            float v = ((float)rand() / RAND_MAX * 2.0f - 1.0f) * 0.6f;
+            buf[2 * i] = v; buf[2 * i + 1] = -v;
+        }
+        hs_process(&st, buf, 2048);
+        for (int i = 0; i < 4096; ++i) {
+            if (!(buf[i] == buf[i]) || fabsf(buf[i]) > 50.0f) bad++;
+            if (fabsf(buf[i]) > worst) worst = fabsf(buf[i]);
+        }
+    }
+    printf("     max feedback 0.95 + 30 dB drive, 6 bands, all styles: peak %.2f\n", worst);
+    check(bad == 0, "feedback at 0.95 is finite and bounded for every style");
+}
+
+static double tone_gain_db(const HsPreset *p, double amp_db, int total, int meas)
+{
+    HsState st;
+    setup(&st, p);
+    float *buf = (float *)calloc((size_t)total * 2, sizeof(float));
+    make_sine(buf, total, 1000.0, amp_db);
+    hs_process(&st, buf, total);
+    double gi = rms_db(buf, total, total - meas);
+    /* input RMS for a sine of peak amp_db */
+    double gi_in = amp_db - 3.0102999566;
+    free(buf);
+    return gi - gi_in; /* gain applied by the band, dB */
+}
+
+static void test_dynamics(void)
+{
+    /* compression: static slope above threshold must be 1/R */
+    HsPreset p = base_preset(HS_CLEAN, 0, 1);
+    p.band[0].dyn = 0.5f; /* R = 1 + 19*0.5 = 10.5 */
+    p.band[0].dyn_thresh_db = -30.0f;
+    p.band[0].dyn_attack_ms = 2.0f;
+    p.band[0].dyn_release_ms = 50.0f;
+    const double R = 10.5;
+    const int total = FS, meas = FS / 2;
+    double g_lo = tone_gain_db(&p, -12.0, total, meas);
+    double g_hi = tone_gain_db(&p, -6.0, total, meas);
+    double slope = ((-6.0 + g_hi) - (-12.0 + g_lo)) / 6.0; /* output dB per input dB */
+    printf("     compress 0.5 (R=10.5) T=-30: gain %.2f dB @-12, %.2f dB @-6, slope %.3f\n",
+           g_lo, g_hi, slope);
+    check(fabs(slope - 1.0 / R) < 0.02, "compressor static slope above threshold is 1/ratio");
+    check(g_lo < -1.0 && g_hi < -3.0, "compressor reduces gain above threshold");
+
+    /* gate/expander: below threshold attenuation, capped at range */
+    HsPreset g = base_preset(HS_CLEAN, 0, 1);
+    g.band[0].dyn = -0.5f; /* R = 5.5, range 18 dB */
+    g.band[0].dyn_thresh_db = -20.0f;
+    g.band[0].dyn_attack_ms = 2.0f;
+    g.band[0].dyn_release_ms = 30.0f;
+    double gq = tone_gain_db(&g, -50.0, total, meas);
+    double gl = tone_gain_db(&g, -6.0, total, meas);
+    printf("     gate -0.5 (R=5.5, range 18): gain %.2f dB @-50, %.2f dB @-6\n", gq, gl);
+    check(fabs(gq + 18.0) < 1.0, "gate attenuates below threshold to its range limit");
+    check(fabs(gl) < 0.4, "gate leaves signal above threshold untouched");
+
+    /* release timing: drop from -6 dBFS to -46 dBFS and time the gain recovery
+     * to within 1 dB of unity; doubling the release doubles the time */
+    double times[2];
+    const float relms[2] = {50.0f, 200.0f};
+    for (int r = 0; r < 2; ++r) {
+        HsPreset q = p;
+        q.band[0].dyn_release_ms = relms[r];
+        HsState st;
+        setup(&st, &q);
+        const int n1 = (int)(0.3 * FS), n2 = (int)(0.7 * FS), n = n1 + n2;
+        float *buf = (float *)calloc((size_t)n * 2, sizeof(float));
+        make_sine(buf, n1, 1000.0, -6.0);
+        /* quiet tail: -46 dBFS */
+        double aq = pow(10.0, -46.0 / 20.0);
+        for (int i = n1; i < n; ++i) {
+            float v = (float)(aq * sin(2.0 * M_PI * 1000.0 * i / FS));
+            buf[2 * i] = v; buf[2 * i + 1] = v;
+        }
+        hs_process(&st, buf, n);
+        /* gain per 2 ms window after the step, relative to the input tone */
+        int win = FS / 500;
+        int found = -1;
+        for (int i = n1; i + win < n; i += win) {
+            double e = 0.0;
+            for (int k = i; k < i + win; ++k) e += (double)buf[2 * k] * buf[2 * k];
+            e /= win;
+            double in_rms2 = 0.5 * aq * aq;
+            double gain_db = 10.0 * log10(e / in_rms2 + 1e-30);
+            if (gain_db > -1.0) { found = i - n1; break; }
+        }
+        times[r] = found < 0 ? 9999.0 : (double)found * 1000.0 / FS;
+        free(buf);
+    }
+    printf("     release 50 ms: gain back within 1 dB after %.0f ms; 200 ms: %.0f ms\n",
+           times[0], times[1]);
+    check(times[0] > 20.0 && times[0] < 500.0, "release 50 ms recovery in a sensible time");
+    double ratio = times[1] / (times[0] + 1e-9);
+    check(ratio > 2.5 && ratio < 5.5, "release 200 ms takes ~4x as long as 50 ms");
+
+    /* attack: higher attack slows the onset of gain reduction */
+    double att_gain[2];
+    const float attms[2] = {1.0f, 40.0f};
+    for (int a = 0; a < 2; ++a) {
+        HsPreset q = p;
+        q.band[0].dyn_attack_ms = attms[a];
+        HsState st;
+        setup(&st, &q);
+        float *buf = (float *)calloc((size_t)(FS / 20) * 2, sizeof(float));
+        make_sine(buf, FS / 20, 1000.0, -6.0); /* first 50 ms of a loud tone */
+        hs_process(&st, buf, FS / 20);
+        att_gain[a] = rms_db(buf, FS / 20, FS / 50) - (-6.0 - 3.0102999566);
+        free(buf);
+    }
+    printf("     attack 1 ms: gain at 20-50 ms %.2f dB; attack 40 ms: %.2f dB\n",
+           att_gain[0], att_gain[1]);
+    check(att_gain[0] < att_gain[1] - 1.5, "slower attack holds back the gain reduction");
+}
+
+static void test_preset_roundtrip(void)
+{
+    HsPreset p;
+    hs_preset_default(&p);
+    p.bands = 2;
+    p.cross_hz[0] = 600.0f;
+    p.band[0].style = HS_TAPE_WARM;
+    p.band[0].drive_db = 14.0f;
+    p.band[0].bass_db = -2.0f;
+    p.band[0].feedback = 0.6f;
+    p.band[0].fb_freq_hz = 1800.0f;
+    p.band[0].dyn = 0.45f;
+    p.band[0].dyn_thresh_db = -22.0f;
+    p.band[0].dyn_attack_ms = 3.0f;
+    p.band[0].dyn_release_ms = 90.0f;
+    p.band[1].style = HS_CLEAN;
+    p.band[1].mix = 0.5f;
+    p.band[1].dyn = -0.35f;
+    p.band[1].dyn_thresh_db = -35.0f;
+
+    const char *path = "/tmp/hs_roundtrip.sat";
+    check(hs_preset_save_file(path, &p) == 0, "preset save with fb/dyn fields");
+    HsPreset q;
+    char err[128] = "";
+    int ok = hs_preset_parse_file(path, &q, err, sizeof(err)) == 0;
+    check(ok, "preset parse with fb/dyn fields");
+    remove(path);
+    if (!ok) return;
+    check(q.band[0].style == HS_TAPE_WARM && fabsf(q.band[0].drive_db - 14.0f) < 0.1f &&
+          fabsf(q.band[0].bass_db + 2.0f) < 0.1f, "existing band fields round-trip");
+    check(fabsf(q.band[0].feedback - 0.6f) < 0.002f &&
+          fabsf(q.band[0].fb_freq_hz - 1800.0f) < 0.5f &&
+          fabsf(q.band[0].dyn - 0.45f) < 0.01f &&
+          fabsf(q.band[0].dyn_thresh_db + 22.0f) < 0.1f &&
+          fabsf(q.band[0].dyn_attack_ms - 3.0f) < 0.1f &&
+          fabsf(q.band[0].dyn_release_ms - 90.0f) < 0.1f,
+          "feedback + dynamics fields round-trip");
+    check(fabsf(q.band[1].dyn + 0.35f) < 0.01f &&
+          fabsf(q.band[1].dyn_thresh_db + 35.0f) < 0.1f &&
+          fabsf(q.band[1].dyn_attack_ms - 5.0f) < 0.1f,
+          "second band dynamics + defaults round-trip");
+
+    /* old eight-field band lines still parse with dynamics/feedback off */
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fputs("oversample = 4\nband = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0\n", f);
+        fclose(f);
+    }
+    HsPreset old;
+    ok = hs_preset_parse_file(path, &old, err, sizeof(err)) == 0;
+    remove(path);
+    check(ok && fabsf(old.band[0].drive_db - 5.0f) < 0.01f &&
+          old.band[0].feedback == 0.0f && old.band[0].dyn == 0.0f &&
+          fabsf(old.band[0].fb_freq_hz - 1200.0f) < 0.5f,
+          "old 8-field preset lines parse with fb/dyn off");
+}
+
 int main(void)
 {
     printf("== crossover\n");   test_crossover();
@@ -466,6 +723,9 @@ int main(void)
     printf("== levels\n");      test_levels();
     printf("== mix/tone/dc\n"); test_mix_tone_dc();
     printf("== aliasing\n");    test_alias();
+    printf("== feedback\n");    test_feedback();
+    printf("== dynamics\n");    test_dynamics();
+    printf("== presets\n");     test_preset_roundtrip();
     printf("== stability\n");   test_stability();
     printf(fails ? "\n%d FAILED\n" : "\nall checks passed\n", fails);
     return fails ? 1 : 0;

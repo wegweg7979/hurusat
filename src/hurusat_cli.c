@@ -12,6 +12,8 @@
  *   --tone bass,mid,treble,presence (dB)
  *   --level DB  --output DB  --cross "f1,f2,.."  --oversample 1|2|4|8
  *   --solo N    --rate HZ
+ *   --feedback 0..0.95  --fb-freq HZ  --dynamics -1..1
+ *   --dyn-thresh DB  --dyn-att MS  --dyn-rel MS
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +33,12 @@ static void usage(FILE *out)
         "  --mix 0..1         band 0 dry/wet\n"
         "  --tone b,m,t,p     band 0 bass,mid,treble,presence in dB (-15..15)\n"
         "  --level DB         band 0 level (dB)\n"
+        "  --feedback 0..0.95 band 0 feedback amount (0 = off)\n"
+        "  --fb-freq HZ       band 0 feedback ringing frequency (80..8000)\n"
+        "  --dynamics -1..1   band 0 dynamics: + compress, - gate/expand, 0 off\n"
+        "  --dyn-thresh DB    band 0 dynamics threshold (-60..0)\n"
+        "  --dyn-att MS       band 0 dynamics attack (0.5..100)\n"
+        "  --dyn-rel MS       band 0 dynamics release (5..2000)\n"
         "  --output DB        output gain (dB)\n"
         "  --cross f1,f2,..   crossover frequencies between bands\n"
         "  --oversample N     1, 2, 4 or 8\n"
@@ -185,6 +193,18 @@ int main(int argc, char *argv[])
             p.band[0].mix = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--level") && i + 1 < argc) {
             p.band[0].level_db = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--feedback") && i + 1 < argc) {
+            p.band[0].feedback = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--fb-freq") && i + 1 < argc) {
+            p.band[0].fb_freq_hz = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--dynamics") && i + 1 < argc) {
+            p.band[0].dyn = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--dyn-thresh") && i + 1 < argc) {
+            p.band[0].dyn_thresh_db = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--dyn-att") && i + 1 < argc) {
+            p.band[0].dyn_attack_ms = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--dyn-rel") && i + 1 < argc) {
+            p.band[0].dyn_release_ms = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--output") && i + 1 < argc) {
             p.output_db = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--solo") && i + 1 < argc) {

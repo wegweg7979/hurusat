@@ -25,9 +25,9 @@ Signal path per channel, frame-major:
 
 ```
 split (LR4 tree, phase-aligned with LR4 allpasses)
-  -> per band: drive gain -> oversampled waveshaper (halfband 95/31-tap)
+  -> per band: (+ feedback) -> drive gain -> oversampled waveshaper (halfband 95/31-tap)
      -> DC blocker (20 Hz) -> tone stack (bass/mid/treble/presence biquads)
-     -> level -> dry/wet mix
+     -> level -> dry/wet mix -> dynamics gain (detector on the band input)
   -> sum -> output gain
 ```
 
@@ -44,14 +44,32 @@ split (LR4 tree, phase-aligned with LR4 allpasses)
 - **Oversampling**: per band, polyphase halfband cascade. The stage touching the
   base rate uses a 95-tap Blackman halfband (flat to 22 kHz, −78 dB at 27 kHz);
   outer stages use 31 taps. `oversample = 1|2|4|8` (default 4).
+- **Feedback** (per band): the band output is filtered by a constant-peak
+  bandpass and added back into the band input, so the loop rings at the chosen
+  **Feedback Frequency** (80–8000 Hz). The bandpass centre is solved for the
+  phase lead that cancels the one-sample loop delay, so the ring lands on the
+  set frequency (measured 1000→1004.9 Hz, 3000→3064.5 Hz at 90 %). Amount is the
+  loop gain 0–95 %; the returned signal is `tanh`-limited, so even 95 % with 30 dB
+  drive across 6 bands stays bounded (peak 2.98 in the harness).
+- **Dynamics** (per band, `dyn` −1..+1, 0 = off): positive is a feed-forward
+  compressor (ratio `1 + 19·dyn`, up to 20:1), negative is a downward expander /
+  gate (ratio `1 + 9·|dyn|`, max attenuation `36·|dyn|` dB). The detector is a
+  peak envelope on the band input (pre-feedback, per channel) with attack and
+  release one-poles; a 6 dB soft knee around the threshold; the resulting gain is
+  applied after the band's mix/level. The `Dynamics` knob maps directly onto the
+  signed amount; `Dyn Thr` (−60..0 dBFS), `Attack` (0.5–100 ms) and `Release`
+  (5–2000 ms) shape it. Measured: compression slope 0.095 for R = 10.5
+  (= 1/R), gate reaches its −18 dB range at −50 dBFS and passes −6 dBFS
+  untouched, release 200 ms takes 4× as long as 50 ms (550 ms vs 136 ms).
 - **Mix** uses a fractional delay on the dry band matched to the oversampler's
   exact latency (47 / 54.5 / 58.25 samples at 2× / 4× / 8×), so dry+wet does
   not comb and the level is identical across oversampling factors.
 
-Not yet (next stages): per-band feedback, per-band dynamics, mid/side,
-slope and linear-phase options, modulation (LFO/EG/EF/matrix). Status: ~20 % of
-one core for 6 bands at 8× realtime on this machine (mostly halfband filtering);
-4× is roughly half that.
+Not yet (next stages): mid/side, slope and linear-phase options, modulation
+(LFO/EG/EF/matrix). Status: ~21 % of one core for 6 bands at 8× realtime on
+this machine (halfband filtering dominates); dynamics on all 6 bands at 8×
+measured 20.8 → 21.8 % — the `log10f`/`powf` in the detector is small next to
+the halfband work.
 
 ## PipeWire chain (`hurusat.so`, `hurusat-ctl`)
 
@@ -124,9 +142,15 @@ output = 0.0
 cross = 150 600 2500
 band = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0
        style      drive mix bass mid treble pres level
+       [feedback fb_freq dyn dyn_thresh dyn_att dyn_rel]   # optional tail
 ```
 
-CLI overrides apply to band 0: `--style --drive --mix --tone b,m,t,p --level`,
+The six optional tail fields default to `0 1200 0 -24 5 120` when omitted, so
+older 8-field lines keep loading with feedback and dynamics off.
+`hs_preset_print` always writes all 14 fields.
+
+CLI overrides apply to band 0: `--style --drive --mix --tone b,m,t,p --level
+--feedback --fb-freq --dynamics --dyn-thresh --dyn-att --dyn-rel`,
 plus `--bands N --cross f1,f2,.. --oversample N --solo N --output dB`.
 
 ## Verification (`bin/sat-check`)
@@ -147,6 +171,16 @@ plus `--bands N --cross f1,f2,.. --oversample N --solo N --output dB`.
 - aliasing on a 9 kHz tone through amp_uk at drive 24: residual −53 dB at 8×
   vs −10 dB at 1×
 - extreme drive 36 dB, 6 bands, ±1.5 noise: all outputs finite, peak 2.7
+- feedback (clean loop, impulse): rings at 1000→1004.9 Hz and 3000→3064.5 Hz
+  for 90 % loop gain, decays, and at 95 % with 30 dB drive across 6 bands and
+  every style stays finite (peak 2.98)
+- dynamics: compressor slope 0.095 at R = 10.5 (= 1/R), gain −15.7 dB @ −12
+  and −21.1 dB @ −6 dBFS above a −30 dBFS threshold; gate −0.5 attenuates
+  −50 dBFS by its −18 dB range and leaves −6 dBFS at 0.00 dB; release recovery
+  time 136 ms (50 ms) vs 550 ms (200 ms), ratio 4×; attack 1 ms vs 40 ms
+  differs by 11.8 dB at 20–50 ms
+- preset round-trip incl. all 6 feedback/dynamics fields, and old 8-field
+  band lines parse with them off
 
 CLI checks cover preset parsing, `--raw`, and an ffmpeg wav→wav round-trip.
 

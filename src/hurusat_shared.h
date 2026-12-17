@@ -16,7 +16,7 @@
 
 #define HS_BINS        96
 #define HS_FFT_N       4096
-#define HS_SHARED_MAGIC 0x48535531u /* "HSU1" */
+#define HS_SHARED_MAGIC 0x48535532u /* "HSU2" (layout changed with dyn/fb fields) */
 
 typedef struct {
     unsigned int magic;

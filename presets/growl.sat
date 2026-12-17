@@ -1,0 +1,7 @@
+# growl - warm lows compressed, a resonant mid with feedback, bright amp top
+oversample = 4
+output = -1.0
+cross = 180 2800
+band = tape_warm 12.0 1.00 1.0 0.0 0.0 0.0 0.0 0.250 900 0.35 -26.0 3.0 140.0
+band = tube_juicy 22.0 1.00 0.0 2.0 0.0 0.0 0.0 0.550 1500 0.20 -28.0 2.0 110.0
+band = amp_us 16.0 1.00 0.0 0.0 2.0 0.0 0.0 0.000 1200 0.00 -24.0 5.0 120.0

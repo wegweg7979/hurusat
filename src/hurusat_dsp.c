@@ -173,6 +173,46 @@ static void bq_bell(HsBqC *c, double fc, double q, double gain_db, int fs)
             1 + alpha / A, -2 * cs, 1 - alpha / A);
 }
 
+/* Constant 0 dB peak-gain bandpass (the feedback loop's ringing filter). */
+static void bq_bandpass(HsBqC *c, double fc, double q, int fs)
+{
+    double f = clampd(fc, 10.0, 0.45 * fs);
+    double w0 = 2.0 * M_PI * f / fs;
+    double cs = cos(w0), sn = sin(w0);
+    double alpha = sn / (2.0 * q);
+    bq_norm(c, alpha, 0.0, -alpha, 1 + alpha, -2 * cs, 1 - alpha);
+}
+
+/* Phase (radians) of a biquad at z = e^{jw}. */
+static double bq_phase(const HsBqC *c, double w)
+{
+    double c1 = cos(w), s1 = sin(w), c2 = cos(2 * w), s2 = sin(2 * w);
+    double nre = c->b0 + c->b1 * c1 + c->b2 * c2;
+    double nim = -(c->b1 * s1 + c->b2 * s2);
+    double dre = 1.0 + c->a1 * c1 + c->a2 * c2;
+    double dim = -(c->a1 * s1 + c->a2 * s2);
+    return atan2(nim, nre) - atan2(dim, dre);
+}
+
+/* Feedback loops close one sample late: the loop is z^-1 * BP(z), so it rings
+ * where argument(BP) - w = 0, which is above the bandpass centre. Solve for the
+ * centre that makes the loop ring exactly at f_ring. */
+static void bq_ring_bandpass(HsBqC *c, double f_ring, double q, int fs)
+{
+    double f = clampd(f_ring, 10.0, 0.45 * fs);
+    double w0 = 2.0 * M_PI * f / fs;
+    double lo = f * 0.4, hi = f * 6.0;
+    double fmax = 0.44 * fs;
+    if (hi > fmax) hi = fmax;
+    HsBqC t;
+    for (int i = 0; i < 32; ++i) {
+        double mid = sqrt(lo * hi);
+        bq_bandpass(&t, mid, q, fs);
+        if (bq_phase(&t, w0) < w0) lo = mid; else hi = mid;
+    }
+    bq_bandpass(c, sqrt(lo * hi), q, fs);
+}
+
 static inline float bq_tick(const HsBqC *c, HsBqSf *s, float x)
 {
     double y = c->b0 * x + s->z1;
@@ -238,6 +278,31 @@ void hs_apply(HsState *s, const HsPreset *in)
         bq_bell (&s->tone_c[b][1], 900.0, 0.7, bp->mid_db, s->fs);
         bq_shelf(&s->tone_c[b][2], 3500.0, 0.7071067811865476, bp->treble_db, s->fs, 1);
         bq_bell (&s->tone_c[b][3], 5500.0, 1.0, bp->pres_db, s->fs);
+
+        /* feedback loop: bandpass at the ringing frequency, Q = 1, phase-shifted
+         * to compensate the one-sample loop delay so it rings at fb_freq_hz */
+        bq_ring_bandpass(&s->fb_c[b], bp->fb_freq_hz, 1.0, s->fs);
+
+        /* dynamics: signed knob -> direction/ratio/range + detector constants */
+        if (fabsf(bp->dyn) < 0.01f) {
+            s->dyn_dir[b] = 0;
+            s->dyn_ratio[b] = 1.0f;
+            s->dyn_range_db[b] = 0.0f;
+        } else if (bp->dyn > 0.0f) {
+            s->dyn_dir[b] = 1;
+            s->dyn_ratio[b] = 1.0f + 19.0f * bp->dyn;      /* up to 20:1 */
+            s->dyn_range_db[b] = 60.0f;
+        } else {
+            s->dyn_dir[b] = -1;
+            s->dyn_ratio[b] = 1.0f + 9.0f * (-bp->dyn);    /* up to 10:1 expander */
+            s->dyn_range_db[b] = 36.0f * (-bp->dyn);       /* max attenuation */
+        }
+        s->dyn_thresh[b] = bp->dyn_thresh_db;
+        double fsd = (double)s->fs;
+        double ta = (double)bp->dyn_attack_ms * 0.001 * fsd;
+        double tr = (double)bp->dyn_release_ms * 0.001 * fsd;
+        s->dyn_att[b] = (float)exp(-1.0 / (ta > 0.25 ? ta : 0.25));
+        s->dyn_rel[b] = (float)exp(-1.0 / (tr > 0.25 ? tr : 0.25));
     }
 }
 
@@ -283,6 +348,33 @@ static float band_shape_os(HsBandCh *bc, float u, int style, float drive_db,
         n = np;
     }
     return src[0];
+}
+
+static inline float dyn_gain(HsState *s, int b, float env)
+{
+    const float env_db = 20.0f * log10f(env + 1e-9f);
+    const float knee = 6.0f;
+    const float slope = 1.0f - 1.0f / s->dyn_ratio[b];
+    float gdb = 0.0f;
+    if (s->dyn_dir[b] > 0) {
+        const float over = env_db - s->dyn_thresh[b];
+        if (over >= knee * 0.5f) gdb = -slope * over;
+        else if (over > -knee * 0.5f) {
+            const float t = over + knee * 0.5f;
+            gdb = -slope * t * t / (2.0f * knee);
+        }
+    } else if (s->dyn_dir[b] < 0) {
+        const float under = s->dyn_thresh[b] - env_db;
+        float r;
+        if (under >= knee * 0.5f) r = slope * under;
+        else if (under > -knee * 0.5f) {
+            const float t = under + knee * 0.5f;
+            r = slope * t * t / (2.0f * knee);
+        } else r = 0.0f;
+        gdb = -r;
+        if (gdb < -s->dyn_range_db[b]) gdb = -s->dyn_range_db[b];
+    }
+    return powf(10.0f, gdb / 20.0f);
 }
 
 void hs_process(HsState *s, float *buf, int frames)
@@ -332,17 +424,20 @@ void hs_process(HsState *s, float *buf, int frames)
             for (int b = 0; b < nb; ++b) {
                 HsBandCh *bc = &s->bch[b][c];
                 const HsBandParam *bp = &p->band[b];
-                float in = bs[b];
+                const float band_in = bs[b];
                 if (p->solo >= 0 && p->solo != b) {
                     /* keep filter/shaper states moving for a click-free solo,
                      * but do not contribute to the output */
                     if (bp->style != HS_CLEAN && mix[b] > 0.0f) {
-                        (void)frac_delay(bc, in, s->dry_lat);
-                        (void)band_shape_os(bc, in * drv[b], bp->style,
+                        (void)frac_delay(bc, band_in, s->dry_lat);
+                        (void)band_shape_os(bc, band_in * drv[b], bp->style,
                                             bp->drive_db, stages);
                     }
                     continue;
                 }
+                float in = band_in;
+                if (bp->feedback > 0.0f && bc->fb_sig != 0.0f)
+                    in = band_in + bp->feedback * tanhf(bc->fb_sig);
                 float dry;
                 if (bp->style == HS_CLEAN) {
                     dry = in;
@@ -371,6 +466,14 @@ void hs_process(HsState *s, float *buf, int frames)
                         proc = bq_tick(&s->tone_c[b][t], &bc->tone[t], proc);
                 }
                 float y = (dry * (1.0f - mix[b]) + proc * mix[b]) * lvl[b];
+                if (s->dyn_dir[b] != 0) {
+                    const float a = fabsf(band_in);
+                    const float coef = (a > bc->dyn_env) ? s->dyn_att[b] : s->dyn_rel[b];
+                    bc->dyn_env = a + coef * (bc->dyn_env - a);
+                    y *= dyn_gain(s, b, bc->dyn_env);
+                }
+                if (bp->feedback > 0.0f)
+                    bc->fb_sig = bq_tick(&s->fb_c[b], &bc->fb_filt, y);
                 sum += y;
             }
             *px = sum * out_gain;

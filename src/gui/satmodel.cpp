@@ -31,6 +31,12 @@ QVariantMap bandToMap(const HsPreset &p, int b)
     m.insert(QStringLiteral("treble"), (double)bp.treble_db);
     m.insert(QStringLiteral("presence"), (double)bp.pres_db);
     m.insert(QStringLiteral("level"), (double)bp.level_db);
+    m.insert(QStringLiteral("feedback"), (double)bp.feedback);
+    m.insert(QStringLiteral("fb_freq"), (double)bp.fb_freq_hz);
+    m.insert(QStringLiteral("dyn"), (double)bp.dyn);
+    m.insert(QStringLiteral("dyn_thresh"), (double)bp.dyn_thresh_db);
+    m.insert(QStringLiteral("dyn_att"), (double)bp.dyn_attack_ms);
+    m.insert(QStringLiteral("dyn_rel"), (double)bp.dyn_release_ms);
     m.insert(QStringLiteral("lo"), (double)lo);
     m.insert(QStringLiteral("hi"), (double)hi);
     return m;
@@ -287,6 +293,12 @@ void SatModel::setBandValue(int index, const QString &key, double value)
     else if (key == QLatin1String("treble")) bp.treble_db = (float)value;
     else if (key == QLatin1String("presence")) bp.pres_db = (float)value;
     else if (key == QLatin1String("level")) bp.level_db = (float)value;
+    else if (key == QLatin1String("feedback")) bp.feedback = (float)value;
+    else if (key == QLatin1String("fb_freq")) bp.fb_freq_hz = (float)value;
+    else if (key == QLatin1String("dyn")) bp.dyn = (float)value;
+    else if (key == QLatin1String("dyn_thresh")) bp.dyn_thresh_db = (float)value;
+    else if (key == QLatin1String("dyn_att")) bp.dyn_attack_ms = (float)value;
+    else if (key == QLatin1String("dyn_rel")) bp.dyn_release_ms = (float)value;
     else return;
     m_loadedPreset.clear();
     commit(true);

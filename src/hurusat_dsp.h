@@ -42,6 +42,15 @@ typedef struct {
     float treble_db;      /* -15..+15, high shelf 3.5 kHz */
     float pres_db;        /* -15..+15, bell 5.5 kHz */
     float level_db;       /* -60..+18 */
+    /* per-band feedback: processed band output fed back into the band input
+     * through a resonant bandpass at fb_freq_hz */
+    float feedback;       /* 0..0.95 loop gain (0 = off) */
+    float fb_freq_hz;     /* 80..8000 ringing frequency */
+    /* per-band dynamics: negative = gate/expander, positive = compressor */
+    float dyn;            /* -1..+1 (0 = off) */
+    float dyn_thresh_db;  /* -60..0 dBFS envelope threshold */
+    float dyn_attack_ms;  /* 0.5..100 */
+    float dyn_release_ms; /* 5..2000 */
 } HsBandParam;
 
 typedef struct {
@@ -94,6 +103,9 @@ typedef struct {
     HsBqSf tone[4];
     float dline[128];         /* dry alignment delay line (max OS latency 58.25) */
     int dpos;
+    HsBqSf fb_filt;           /* bandpass state of the feedback loop */
+    float fb_sig;             /* filtered band output fed back next sample */
+    float dyn_env;            /* peak envelope of the band input (linear) */
 } HsBandCh;
 
 typedef struct {
@@ -112,6 +124,14 @@ typedef struct {
      * sum to a flat-magnitude allpass. */
     HsBqC ap_c[HS_MAX_SPLITS][2];
     HsBqSf ap[HS_MAX_BANDS][HS_MAX_SPLITS][2];
+    /* per-band feedback filter + dynamics detector constants */
+    HsBqC fb_c[HS_MAX_BANDS];
+    int   dyn_dir[HS_MAX_BANDS];       /* -1 gate, 0 off, +1 compress */
+    float dyn_ratio[HS_MAX_BANDS];
+    float dyn_range_db[HS_MAX_BANDS];
+    float dyn_thresh[HS_MAX_BANDS];
+    float dyn_att[HS_MAX_BANDS];       /* one-pole coefficients */
+    float dyn_rel[HS_MAX_BANDS];
     HsBandCh bch[HS_MAX_BANDS][HS_MAX_CH];
 } HsState;
 
