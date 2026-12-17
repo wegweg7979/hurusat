@@ -153,10 +153,24 @@ ApplicationWindow {
                 spacing: 12
 
                 Rectangle {
+                    id: chainButton
+                    objectName: "chainButton"
+                    width: 96; height: 24; radius: 3
+                    color: sat.chainOn ? theme.accent : theme.lighterBackground
+                    opacity: sat.chainBusy ? 0.6 : 1
+                    Text { anchors.centerIn: parent
+                           text: "chain: " + (sat.chainBusy ? "…" : (sat.chainOn ? "on" : "off"))
+                           font.family: theme.fontFamily; font.pixelSize: 11
+                           color: sat.chainOn ? theme.darkBackground : theme.foreground }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        onClicked: sat.toggleChain() }
+                }
+                Rectangle {
                     id: playButton
                     objectName: "playButton"
                     width: 64; height: 24; radius: 3
                     color: sat.playing ? theme.green : theme.lighterBackground
+                    opacity: sat.chainOn ? 0.4 : 1
                     Text { anchors.centerIn: parent
                            text: sat.playing ? "■ stop" : "▶ play"
                            font.family: theme.fontFamily; font.pixelSize: 11

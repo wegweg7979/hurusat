@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QProcess>
 #include <QStandardPaths>
 #include <QUrl>
 #include <QTextStream>
@@ -73,6 +74,13 @@ SatModel::SatModel(QObject *parent) : QObject(parent)
     }
     m_selected = 0;
     writeShared();
+
+    // PipeWire chain state: poll `hurusat-ctl status` so the chain button matches
+    // whether the chain is installed (the ctl script owns that state).
+    m_chainPoll.setInterval(3000);
+    connect(&m_chainPoll, &QTimer::timeout, this, &SatModel::refreshChain);
+    m_chainPoll.start();
+    QTimer::singleShot(0, this, &SatModel::refreshChain);
 }
 
 SatModel::~SatModel()
@@ -393,6 +401,10 @@ void SatModel::reloadPresets() { emit presetsChanged(); }
 void SatModel::play()
 {
     if (m_playing) return;
+    if (m_chainOn) {
+        setStatus(QStringLiteral("chain is on: audio already runs through hurusat.sink — turn the chain off to use the standalone preview"));
+        return;
+    }
     m_engine->stopEngine();
     m_engine->setSourceFile(m_source);
     m_playing = true;
@@ -468,6 +480,75 @@ void SatModel::makeDemoSpectrum()
     m_levelOut = -15.2;
     m_running = true;
     emit spectrumChanged();
+}
+
+void SatModel::refreshChain()
+{
+    if (m_ctlProc || m_chainBusy) return;
+    QProcess *p = new QProcess(this);
+    m_ctlProc = p;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    p->setProcessEnvironment(env);
+    connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError) {
+        if (m_ctlProc == p) m_ctlProc = nullptr;
+        if (m_chainOn) { m_chainOn = false; emit chainChanged(); }
+        p->deleteLater();
+    });
+    connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this, p](int, QProcess::ExitStatus) {
+        bool on = false;
+        const QString out = QString::fromLocal8Bit(p->readAllStandardOutput());
+        for (const QString &line : out.split(QLatin1Char('\n'))) {
+            if (line.startsWith(QLatin1String("conf:")) &&
+                !line.contains(QLatin1String("(none)")))
+                on = true;
+        }
+        if (m_ctlProc != p) { p->deleteLater(); return; } /* superseded by a toggle */
+        m_ctlProc = nullptr;
+        if (m_chainOn != on) { m_chainOn = on; emit chainChanged(); }
+        p->deleteLater();
+    });
+    p->start(QStringLiteral("hurusat-ctl"), QStringList{QStringLiteral("status")});
+}
+
+void SatModel::toggleChain()
+{
+    if (m_chainBusy) return;
+    m_chainBusy = true;
+    emit chainChanged();
+    QProcess *p = new QProcess(this);
+    m_ctlProc = p;
+    const QString action = m_chainOn ? QStringLiteral("off") : QStringLiteral("on");
+    setStatus(action == QLatin1String("on")
+                  ? QStringLiteral("enabling the hurusat chain — PipeWire restarts, audio drops ~2 s…")
+                  : QStringLiteral("disabling the hurusat chain — PipeWire restarts, audio drops ~2 s…"));
+    connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError) {
+        if (m_ctlProc == p) m_ctlProc = nullptr;
+        m_chainBusy = false;
+        emit chainChanged();
+        setStatus(QStringLiteral("hurusat-ctl is not available (install it with 'make install')"));
+        p->deleteLater();
+    });
+    connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this, p, action](int rc, QProcess::ExitStatus) {
+        QString out = QString::fromLocal8Bit(p->readAllStandardOutput());
+        const QString err = QString::fromLocal8Bit(p->readAllStandardError()).trimmed();
+        const QStringList lines = out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        const QString last = lines.isEmpty() ? QString() : lines.last().trimmed();
+        if (m_ctlProc == p) m_ctlProc = nullptr;
+        m_chainBusy = false;
+        m_chainOn = (rc == 0);
+        if (action == QLatin1String("off") && rc == 0) m_chainOn = false;
+        emit chainChanged();
+        if (rc != 0)
+            setStatus(err.isEmpty() ? QStringLiteral("hurusat-ctl %1 failed (rc %2)").arg(action).arg(rc)
+                                    : err);
+        else
+            setStatus(last.isEmpty() ? QStringLiteral("chain %1").arg(action) : last);
+        p->deleteLater();
+        QTimer::singleShot(1200, this, &SatModel::refreshChain);
+    });
+    p->start(QStringLiteral("hurusat-ctl"), QStringList{action});
 }
 
 void SatModel::poll()

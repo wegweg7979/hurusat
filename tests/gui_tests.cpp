@@ -23,6 +23,7 @@ private slots:
     void sharedRoundTrip();
     void engineTestSource();
     void engineFileSource();
+    void chainToggleDryRun();
 
 private:
     QTemporaryDir *m_tmp = nullptr;
@@ -258,6 +259,44 @@ void GuiTests::engineFileSource()
     QVERIFY(sat.levelOut() > -40.0);
     sat.stop();
     QTRY_VERIFY_WITH_TIMEOUT(!sat.engineRunning(), 3000);
+}
+
+void GuiTests::chainToggleDryRun()
+{
+    // A fake hurusat-ctl on PATH: the model's on/off/status path is exercised
+    // without touching the real PipeWire session.
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + "/bin";
+    QVERIFY(QDir().mkpath(bin));
+    const QString ctl = bin + "/hurusat-ctl";
+    QFile s(ctl);
+    QVERIFY(s.open(QIODevice::WriteOnly));
+    s.write("#!/bin/sh\n"
+            "conf=\"$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hurusat-sink.conf\"\n"
+            "case \"$1\" in\n"
+            "  status) if [ -f \"$conf\" ]; then echo \"conf:     $conf\"; else echo \"conf:     (none)\"; fi ;;\n"
+            "  on) mkdir -p \"$(dirname \"$conf\")\"; echo x > \"$conf\"; echo \"hurusat chain enabled\" ;;\n"
+            "  off) rm -f \"$conf\"; echo \"removed hurusat config\" ;;\n"
+            "esac\n");
+    s.close();
+    s.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    qputenv("PATH", (bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    SatModel sat;
+    QTRY_VERIFY_WITH_TIMEOUT(!sat.chainOn(), 2000);
+    QVERIFY(!sat.chainBusy());
+
+    sat.toggleChain();
+    QTRY_VERIFY_WITH_TIMEOUT(sat.chainOn() && !sat.chainBusy(), 3000);
+    // the standalone preview engine must refuse to start while the chain is on
+    sat.play();
+    QVERIFY(!sat.playing());
+    QVERIFY(sat.status().contains(QStringLiteral("chain is on")));
+
+    sat.toggleChain();
+    QTRY_VERIFY_WITH_TIMEOUT(!sat.chainOn() && !sat.chainBusy(), 3000);
+
+    qputenv("PATH", oldPath);
 }
 
 QTEST_MAIN(GuiTests)

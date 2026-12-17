@@ -96,11 +96,13 @@ and routes the default sink through the `hurusat.sink` node; `off` removes the
 config and restores the hardware sink. `HURUSAT_CTL_DRYRUN=1` tests the script
 without touching the session. Plugin goes to `~/.local/lib/ladspa/hurusat.so`.
 
-When the chain is enabled, use `hurusat-gui` as the editor for it: the preset
-edits apply live and the spectrum is the chain's. Do not press Play in the
-window while the chain is enabled — that starts the standalone preview engine
-(its own ffmpeg → paplay sink), which would be processed a second time by the
-chain. Standalone preview is for the chain-off case.
+When the chain is enabled, `hurusat-gui` is its editor: the preset edits apply
+live and the spectrum is the chain's. The footer has a **chain: on/off** button
+that runs `hurusat-ctl on|off` (async, status line reports the switch; PipeWire
+restarts so audio drops ~2 s) and polls `hurusat-ctl status` every 3 s so it
+follows changes made from a terminal. While the chain is on, Play is refused:
+the standalone preview engine (its own ffmpeg → paplay sink) would otherwise be
+processed a second time by the chain.
 
 ## Window (`hurusat-gui`)
 
@@ -120,8 +122,9 @@ hurusat-gui --source song.wav --play
   mix %, bass/mid/treble/presence, level; solo and remove.
 - **Header**: preset popup (load/save `.sat`), undo/redo, + band (up to 6),
   HQ buttons 1×/2×/4×/8×, output slider (−24..+12 dB).
-- **Footer**: play/stop, "open file…" (audio files decoded by ffmpeg, looped),
-  source name, engine state, in/out levels, status line.
+- **Footer**: chain on/off button (`hurusat-ctl`), play/stop, "open file…"
+  (audio files decoded by ffmpeg, looped), source name, engine state, in/out
+  levels, status line. Play is blocked while the PipeWire chain is enabled.
 - **Audio thread** (`SatEngine`): reads a source block (ffmpeg pipe or generated
   pink noise), reads the preset from the shared mmap file (`hs_shared`), runs
   `hs_process`, publishes in/out spectrum + levels into the same file, and

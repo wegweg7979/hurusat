@@ -69,6 +69,8 @@ void QmlWiringTests::clickSelectsBand()
 
     QQuickItem *canvas = findByName(window->contentItem(), QStringLiteral("satCanvas"));
     QVERIFY2(canvas, "satCanvas not found");
+    QVERIFY2(findByName(window->contentItem(), QStringLiteral("chainButton")),
+           "chainButton not found");
     const QPointF origin = canvas->mapToScene(QPointF(0, 0));
     const double w = canvas->width(), h = canvas->height();
 

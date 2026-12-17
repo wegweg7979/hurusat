@@ -13,6 +13,7 @@
 #include "hurusat_shared.h"
 
 class SatEngine;
+class QProcess;
 
 // The window's model: the preset (bands, crossovers, global settings), undo,
 // presets as .sat files, and the bridge to the audio thread / shared file.
@@ -43,6 +44,8 @@ class SatModel : public QObject
     Q_PROPERTY(QVariantList spectrumOut READ spectrumOut NOTIFY spectrumChanged)
     Q_PROPERTY(QString sharedPath READ sharedPath CONSTANT)
     Q_PROPERTY(QString status READ status WRITE setStatus NOTIFY statusChanged)
+    Q_PROPERTY(bool chainOn READ chainOn NOTIFY chainChanged)
+    Q_PROPERTY(bool chainBusy READ chainBusy NOTIFY chainChanged)
 
 public:
     explicit SatModel(QObject *parent = nullptr);
@@ -65,6 +68,8 @@ public:
     bool canRedo() const { return !m_redo.empty(); }
     bool playing() const { return m_playing; }
     bool engineRunning() const { return m_running; }
+    bool chainOn() const { return m_chainOn; }
+    bool chainBusy() const { return m_chainBusy; }
     QString sourceLabel() const;
     QString sourceFile() const;
     double levelIn() const { return m_levelIn; }
@@ -99,6 +104,7 @@ public:
     Q_INVOKABLE void play();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void togglePlay();
+    Q_INVOKABLE void toggleChain();
     Q_INVOKABLE void setSourceFile(const QString &path);
     Q_INVOKABLE void demoSeed();
     Q_INVOKABLE QString descriptor(int style) const;
@@ -113,10 +119,12 @@ signals:
     void sourceChanged();
     void spectrumChanged();
     void statusChanged();
+    void chainChanged();
     void requestShot();
 
 private slots:
     void poll();
+    void refreshChain();
 
 private:
     void commit(bool history = true);
@@ -146,4 +154,10 @@ private:
     QString m_source;
     QString m_status;
     bool m_demo = false;
+
+    // PipeWire chain state (hurusat-ctl status / on / off)
+    QProcess *m_ctlProc = nullptr;
+    QTimer m_chainPoll;
+    bool m_chainOn = false;
+    bool m_chainBusy = false;
 };
