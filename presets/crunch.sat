@@ -1,0 +1,7 @@
+# crunch: 3-band guitar-amp style distortion
+oversample = 8
+output = 0.0
+cross = 400 3500
+band = amp_us 14.0 0.9 -2.0 0.0 0.0 0.0 -3.0
+band = amp_uk 16.0 0.85 0.0 1.0 2.0 2.0 -4.0
+band = amp_us 10.0 0.6 0.0 0.0 1.0 3.0 -2.0

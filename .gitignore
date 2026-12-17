@@ -1,0 +1,4 @@
+build/
+hurusat
+tools/sat_harness
+*.o

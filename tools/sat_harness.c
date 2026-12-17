@@ -1,0 +1,472 @@
+/* sat_harness.c - numeric verification of the hurusat DSP core.
+ *
+ * Measures behaviour instead of listening: crossover flatness, THD per style,
+ * drive auto-level, mix, tone, DC removal, aliasing vs oversampling, latency
+ * alignment and stability. Prints measurements and fails on violated bounds.
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hurusat_dsp.h"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define FS 48000
+#define FFT_N 16384
+
+static int fails;
+
+static void check(int cond, const char *what)
+{
+    printf("%s  %s\n", cond ? "ok  " : "FAIL", what);
+    if (!cond) fails++;
+}
+
+/* ---- minimal radix-2 FFT ------------------------------------------------- */
+
+static void fft(float *re, float *im, int n)
+{
+    for (int i = 1, j = 0; i < n; ++i) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            float t = re[i]; re[i] = re[j]; re[j] = t;
+            t = im[i]; im[i] = im[j]; im[j] = t;
+        }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        double ang = -2.0 * M_PI / len;
+        for (int i = 0; i < n; i += len) {
+            for (int k = 0; k < len / 2; ++k) {
+                double wr = cos(ang * k), wi = sin(ang * k);
+                int a = i + k, b = i + k + len / 2;
+                double tr = re[b] * wr - im[b] * wi;
+                double ti = re[b] * wi + im[b] * wr;
+                re[b] = (float)(re[a] - tr);
+                im[b] = (float)(im[a] - ti);
+                re[a] = (float)(re[a] + tr);
+                im[a] = (float)(im[a] + ti);
+            }
+        }
+    }
+}
+
+/* Process `n` mono frames (stereo duplicated) through the chain. */
+static void run_mono(HsState *st, float *buf, int n) /* buf interleaved stereo */
+{
+    hs_process(st, buf, n);
+}
+
+static void setup(HsState *st, const HsPreset *p)
+{
+    hs_init(st, FS, 2);
+    hs_apply(st, p);
+}
+
+static double rms_db(const float *buf, int n, int start)
+{
+    double e = 0.0;
+    for (int i = start; i < n; ++i) e += (double)buf[i] * buf[i];
+    e /= (double)(n - start);
+    return 10.0 * log10(e + 1e-30);
+}
+
+static void make_sine(float *buf, int n, double f, double amp_db)
+{
+    double a = pow(10.0, amp_db / 20.0);
+    for (int i = 0; i < n; ++i) {
+        float v = (float)(a * sin(2.0 * M_PI * f * i / FS));
+        buf[2 * i] = v;
+        buf[2 * i + 1] = v;
+    }
+}
+
+/* Spectrum energy in dB, Hann windowed, mono (left channel only). */
+static void spectrum(const float *buf, int n, float *mag_db)
+{
+    static float re[FFT_N], im[FFT_N];
+    for (int i = 0; i < FFT_N; ++i) {
+        /* 4-term Blackman-Harris: sidelobes below -92 dB so alias/THD
+         * measurements are not polluted by leakage from the fundamental */
+        double w = 0.35875 - 0.48829 * cos(2.0 * M_PI * i / (FFT_N - 1))
+                 + 0.14128 * cos(4.0 * M_PI * i / (FFT_N - 1))
+                 - 0.01168 * cos(6.0 * M_PI * i / (FFT_N - 1));
+        float v = i < n ? buf[2 * i] : 0.0f;
+        re[i] = (float)(v * w);
+        im[i] = 0.0f;
+    }
+    fft(re, im, FFT_N);
+    for (int k = 0; k < FFT_N / 2; ++k) {
+        double p = (double)re[k] * re[k] + (double)im[k] * im[k];
+        mag_db[k] = (float)(10.0 * log10(p / (FFT_N * FFT_N) + 1e-30));
+    }
+}
+
+/* THD of a bin-aligned tone: harmonics m*k (m=2..12) vs fundamental. */
+static double thd_and_fund(const float *buf, int n, int k, double *fund_db)
+{
+    float mag[FFT_N / 2];
+    spectrum(buf, n, mag);
+    /* peak near k for fundamental */
+    int best = k;
+    for (int j = k - 3; j <= k + 3; ++j)
+        if (j > 0 && j < FFT_N / 2 && mag[j] > mag[best]) best = j;
+    double p1 = 0, ph = 0;
+    for (int j = best - 3; j <= best + 3; ++j)
+        if (j > 0 && j < FFT_N / 2) p1 += pow(10.0, mag[j] / 10.0);
+    for (int m = 2; m <= 12; ++m) {
+        int h = (m * k) % FFT_N;
+        if (h > FFT_N / 2) h = FFT_N - h;
+        for (int j = h - 3; j <= h + 3; ++j)
+            if (j > 0 && j < FFT_N / 2 && abs(j - best) > 6)
+                ph += pow(10.0, mag[j] / 10.0);
+    }
+    if (fund_db) *fund_db = 10.0 * log10(p1 + 1e-30);
+    return 100.0 * sqrt(ph / (p1 + 1e-30));
+}
+
+/* Non-harmonic (alias) energy relative to total, for a tone at bin k. */
+static double alias_residual_db(const float *buf, int n, int k)
+{
+    float mag[FFT_N / 2];
+    spectrum(buf, n, mag);
+    double tot = 0, resid = 0;
+    for (int j = 1; j < FFT_N / 2; ++j) {
+        double p = pow(10.0, mag[j] / 10.0);
+        tot += p;
+        int is_harm = 0;
+        for (int m = 1; m <= 16; ++m) {
+            int h = m * k;
+            if (h >= FFT_N / 2) continue; /* aliases land elsewhere: count them */
+            if (abs(j - h) <= 8) { is_harm = 1; break; }
+        }
+        if (!is_harm) resid += p;
+    }
+    return 10.0 * log10(resid / (tot + 1e-30) + 1e-30);
+}
+
+static HsPreset base_preset(int style, float drive, int os)
+{
+    HsPreset p;
+    hs_preset_default(&p);
+    p.bands = 1;
+    p.oversample = os;
+    p.band[0].style = style;
+    p.band[0].drive_db = drive;
+    p.band[0].mix = 1.0f;
+    return p;
+}
+
+/* ---- tests --------------------------------------------------------------- */
+
+static void test_crossover(void)
+{
+    HsPreset p = base_preset(HS_CLEAN, 0, 1);
+    p.bands = 4;
+    p.cross_hz[0] = 200; p.cross_hz[1] = 1500; p.cross_hz[2] = 6000;
+    for (int b = 0; b < 4; ++b) p.band[b].style = HS_CLEAN;
+    HsState st;
+    setup(&st, &p);
+
+    /* multi-sine probe: every 7th bin (bin-aligned, so no leakage and the
+     * window edge introduces no artefact) -- compares per-bin magnitude only */
+    enum { LEAD = 4096, TOT = LEAD + FFT_N };
+    static float in[2 * TOT], out[2 * TOT];
+    srand(1234);
+    for (int i = 0; i < TOT; ++i) in[2 * i] = in[2 * i + 1] = 0.0f;
+    for (int k = 12; k < 700; k += 7) {
+        double f = (double)k * FS / FFT_N;
+        double a = 0.04;
+        double ph = 0.3 * k;
+        for (int i = 0; i < TOT; ++i)
+            in[2 * i] += (float)(a * sin(2.0 * M_PI * f * i / FS + ph));
+    }
+    for (int i = 0; i < TOT; ++i) in[2 * i + 1] = in[2 * i];
+    memcpy(out, in, sizeof(out));
+    run_mono(&st, out, TOT);
+
+    float mi[FFT_N / 2], mo[FFT_N / 2];
+    spectrum(in + 2 * LEAD, FFT_N, mi);
+    spectrum(out + 2 * LEAD, FFT_N, mo);
+    double worst = 0.0;
+    int worst_bin = 0;
+    for (int k = 12; k < 700; k += 7) {
+        double d = fabs((double)mo[k] - mi[k]);
+        if (d > worst) { worst = d; worst_bin = k; }
+    }
+    double f_worst = (double)worst_bin * FS / FFT_N;
+    printf("     crossover 4-band LR4: max |dB| deviation %.3f dB at %.0f Hz\n",
+           worst, f_worst);
+    check(worst < 0.15, "4-band LR4 crossover sum is magnitude-flat (<0.15 dB)");
+    double d_in = rms_db(in, TOT, LEAD + 1000), d_out = rms_db(out, TOT, LEAD + 1000);
+    printf("     rms in %.2f dB, out %.2f dB\n", d_in, d_out);
+    check(fabs(d_in - d_out) < 0.05, "crossover preserves RMS (<0.05 dB)");
+
+    /* band separation: solo band 0 with +12 dB should only lift the lows */
+    HsPreset q = p;
+    q.solo = 0;
+    q.band[0].level_db = 12.0f;
+    HsState st2;
+    setup(&st2, &q);
+    static float buf[2 * TOT];
+    memcpy(buf, in, sizeof(buf));
+    run_mono(&st2, buf, TOT);
+    float ms[FFT_N / 2];
+    spectrum(buf + 2 * LEAD, FFT_N, ms);
+    /* probe bins on the multi-sine grid (12 + 7n) */
+    int k100 = 33, k1000 = 341, k2000 = 690;
+    double lift100 = ms[k100] - mi[k100];
+    double att1000 = ms[k1000] - mi[k1000];
+    printf("     solo band0 (+12 dB, split 200 Hz): %.0f Hz %+.1f dB, %.0f Hz %+.1f dB, %.0f Hz %+.1f dB\n",
+           k100 * (double)FS / FFT_N, lift100, k1000 * (double)FS / FFT_N, att1000,
+           k2000 * (double)FS / FFT_N, (double)ms[k2000] - mi[k2000]);
+    check((double)ms[k2000] - mi[k2000] < -40.0, "solo band 0 rejects highs");
+    check(lift100 > 10.0 && att1000 < -20.0,
+          "solo band 0 lifts lows and rejects mids");
+}
+
+static void test_latency(void)
+{
+    static float a[8192 * 2], b[8192 * 2];
+    for (int os = 1; os <= 8; os *= 2) {
+        HsPreset p = base_preset(HS_TUBE_CLEAN, 0, os);
+        HsState st;
+        setup(&st, &p);
+        memset(a, 0, sizeof(a));
+        memset(b, 0, sizeof(b));
+        for (int i = 0; i < 8192; ++i) {
+            float v = i == 100 ? 1e-4f : 0.0f;
+            a[2 * i] = a[2 * i + 1] = v;
+            b[2 * i] = b[2 * i + 1] = v;
+        }
+        run_mono(&st, b, 8192);
+        int peak = 0;
+        for (int i = 90; i < 200; ++i)
+            if (fabsf(b[2 * i]) > fabsf(b[2 * peak])) peak = i;
+        double exp_lat = hs_os_latency(os);
+        printf("     os=%dx: impulse peak at %d (expected %.2f %+.1f)\n",
+               os, peak, exp_lat, peak - 100.0 - exp_lat);
+        check(fabs((peak - 100.0) - exp_lat) <= 1.0,
+              "dry alignment latency matches oversampler delay");
+    }
+}
+
+static void test_styles(void)
+{
+    const int k = 341; /* 999.02 Hz, bin-aligned */
+    const double f = (double)k * FS / FFT_N;
+    double thd[HS_STYLE_COUNT];
+    printf("     style THD @ -12 dBFS, drive 12 dB, 1 band:\n");
+    for (int s = 0; s < HS_STYLE_COUNT; ++s) {
+        HsPreset p = base_preset(s, 12.0f, 8);
+        HsState st;
+        setup(&st, &p);
+        static float buf[FFT_N * 2];
+        make_sine(buf, FFT_N, f, -12.0);
+        run_mono(&st, buf, FFT_N);
+        double fund = 0;
+        thd[s] = thd_and_fund(buf, FFT_N, k, &fund);
+        if (s == HS_RECTIFY) thd[s] = 100.0 * (thd[s] > 100.0 ? 1.0 : thd[s] / 100.0);
+        printf("       %-13s THD %8.3f %%\n", hs_style_name(s), thd[s]);
+    }
+    check(thd[HS_CLEAN] < 0.001, "clean style is transparent");
+    check(thd[HS_TUBE_CLEAN] > 0.2 && thd[HS_TUBE_CLEAN] < 15, "tube_clean saturates moderately");
+    check(thd[HS_TUBE_JUICY] > thd[HS_TUBE_CLEAN] * 1.5, "tube_juicy distorts more than tube_clean");
+    check(thd[HS_TAPE_WARM] > 0.2, "tape_warm saturates");
+    check(thd[HS_TAPE_EXTREME] > thd[HS_TAPE_WARM], "tape_extreme distorts more than tape_warm");
+    check(thd[HS_AMP_US] > 2.0 && thd[HS_AMP_UK] > thd[HS_AMP_US], "amps distort, UK > US");
+    check(thd[HS_TRANS_SUBTLE] > 0.05, "trans_subtle colours the signal");
+    check(thd[HS_FOLDBACK] > 1.0, "foldback folds");
+    /* full-wave rectify has no fundamental: measure 2nd harmonic energy instead */
+    {
+        HsPreset p = base_preset(HS_RECTIFY, 12.0f, 8);
+        HsState st;
+        setup(&st, &p);
+        static float buf[FFT_N * 2];
+        make_sine(buf, FFT_N, f, -12.0);
+        run_mono(&st, buf, FFT_N);
+        float mag[FFT_N / 2];
+        spectrum(buf, FFT_N, mag);
+        int h2 = 2 * k;
+        double p2 = 0, p1 = 0;
+        for (int j = h2 - 3; j <= h2 + 3; ++j) p2 += pow(10.0, mag[j] / 10.0);
+        for (int j = k - 3; j <= k + 3; ++j) p1 += pow(10.0, mag[j] / 10.0);
+        printf("       rectify 2nd harmonic vs fundamental: %+.1f dB\n",
+               10.0 * log10((p2 + 1e-30) / (p1 + 1e-30)));
+        check(p2 > p1 * 10.0, "rectify produces doubled-frequency content");
+    }
+    check(thd[HS_DESTROY] > 1.0, "destroy crushes");
+}
+
+static void test_levels(void)
+{
+    const int k = 341;
+    const double f = (double)k * FS / FFT_N;
+    printf("     drive auto-level (out-in RMS dB, 1 kHz -12 dBFS, os=4):\n");
+    int bad = 0;
+    for (int s = 1; s < HS_STYLE_COUNT; ++s) {
+        printf("       %-13s", hs_style_name(s));
+        for (int d = 0; d <= 36; d += 12) {
+            HsPreset p = base_preset(s, (float)d, 4);
+            if (s == HS_DESTROY) p.band[0].mix = 1.0f;
+            HsState st;
+            setup(&st, &p);
+            static float buf[FFT_N * 2];
+            make_sine(buf, FFT_N, f, -12.0);
+            run_mono(&st, buf, FFT_N);
+            double in_db = -12.0 - 3.0103; /* sine RMS */
+            double out_db = rms_db(buf, FFT_N, 2000);
+            double diff = out_db - in_db;
+            printf(" %+5.1f", diff);
+            double tol = d <= 24 ? 6.5 : 16.0;
+            if (diff < -tol || diff > tol) bad++;
+        }
+        printf("\n");
+    }
+    check(bad == 0, "all styles stay within +/-6.5 dB to drive 24 and +/-16 dB at 36");
+}
+
+static void test_mix_tone_dc(void)
+{
+    const double f = 1000.0;
+    HsPreset p = base_preset(HS_AMP_UK, 15.0f, 8);
+    p.band[0].mix = 0.0f;
+    HsState st;
+    setup(&st, &p);
+    static float buf[FFT_N * 2], dry[FFT_N * 2];
+    make_sine(buf, FFT_N, f, -12.0);
+    memcpy(dry, buf, sizeof(dry));
+    run_mono(&st, buf, FFT_N);
+    double diff = rms_db(buf, FFT_N, 2000) - rms_db(dry, FFT_N, 2000);
+    printf("     mix=0 vs dry: %+.2f dB\n", diff);
+    check(fabs(diff) < 0.05, "mix=0 returns the dry band");
+    double thd = thd_and_fund(buf, FFT_N, 341, NULL);
+    check(thd < 0.05, "mix=0 adds no distortion");
+
+    /* dry/wet alignment: at mix 0.5 the summed level must be the same at every
+     * oversampling factor (a fractional-sample latency error combs the mix) */
+    {
+        double rms[4];
+        int idx = 0;
+        for (int os = 1; os <= 8; os *= 2) {
+            HsPreset q = base_preset(HS_AMP_UK, 12.0f, os);
+            q.band[0].mix = 0.5f;
+            HsState s4;
+            setup(&s4, &q);
+            static float b4[FFT_N * 2];
+            make_sine(b4, FFT_N, f, -12.0);
+            run_mono(&s4, b4, FFT_N);
+            rms[idx++] = rms_db(b4, FFT_N, 2000);
+        }
+        double lo = rms[0], hi = rms[0];
+        for (int i = 1; i < 4; ++i) { if (rms[i] < lo) lo = rms[i]; if (rms[i] > hi) hi = rms[i]; }
+        printf("     mix 0.5 across os 1..8: %.2f..%.2f dB\n", lo, hi);
+        check(hi - lo < 0.2, "dry/wet mix level is oversampling-independent (<0.2 dB)");
+    }
+
+    /* tone controls */
+    struct { int ctl; double freq; int kbin; } tones[4] = {
+        { 0, 60.0, 60 * FFT_N / FS }, { 1, 900.0, 900 * FFT_N / FS },
+        { 2, 14000.0, 14000 * FFT_N / FS }, { 3, 5500.0, 5500 * FFT_N / FS },
+    };
+    for (int t = 0; t < 4; ++t) {
+        HsPreset q = base_preset(HS_CLEAN, 0, 1);
+        float *field[4] = { &q.band[0].bass_db, &q.band[0].mid_db,
+                            &q.band[0].treble_db, &q.band[0].pres_db };
+        *field[t] = 12.0f;
+        HsState s2;
+        setup(&s2, &q);
+        static float b2[FFT_N * 2];
+        make_sine(b2, FFT_N, (double)tones[t].kbin * FS / FFT_N, -12.0);
+        double before = rms_db(b2, FFT_N, 2000);
+        run_mono(&s2, b2, FFT_N);
+        double gain = rms_db(b2, FFT_N, 2000) - before;
+        printf("     tone %d: +12 dB -> %+.2f dB at %.0f Hz\n", t, gain,
+               (double)tones[t].kbin * FS / FFT_N);
+        check(gain > 7.5 && gain < 14.0, "tone control lifts its band ~12 dB");
+    }
+
+    /* DC removal with rectify */
+    HsPreset r = base_preset(HS_RECTIFY, 15.0f, 8);
+    HsState s3;
+    setup(&s3, &r);
+    static float b3[FFT_N * 2];
+    make_sine(b3, FFT_N, 100.0, -6.0);
+    run_mono(&s3, b3, FFT_N);
+    double mean = 0;
+    int from = FFT_N - 4800; /* 100 ms = whole cycles of the 200 Hz rectified tone */
+    for (int i = from; i < FFT_N; ++i) mean += b3[2 * i];
+    mean /= (FFT_N - from);
+    double mean_db = 20.0 * log10(fabs(mean) + 1e-30);
+    printf("     rectify DC offset: %.1f dBFS\n", mean_db);
+    check(mean_db < -70.0, "DC blocker removes rectify offset (<-70 dBFS)");
+
+}
+
+static void test_alias(void)
+{
+    const int k = 3072; /* 9000 Hz */
+    const double f = (double)k * FS / FFT_N;
+    double r[4];
+    int idx = 0;
+    for (int os = 1; os <= 8; os *= 2) {
+        HsPreset p = base_preset(HS_AMP_UK, 24.0f, os);
+        HsState st;
+        setup(&st, &p);
+        static float buf[FFT_N * 2];
+        make_sine(buf, FFT_N, f, -12.0);
+        run_mono(&st, buf, FFT_N);
+        r[idx++] = alias_residual_db(buf, FFT_N, k);
+        printf("     alias residual os=%dx: %.1f dB (rel. total)\n", os, r[idx - 1]);
+    }
+    check(r[0] - r[3] > 12.0, "8x oversampling cuts aliasing by >12 dB vs 1x");
+    check(r[3] < -50.0, "8x alias residual below -50 dB");
+}
+
+static void test_stability(void)
+{
+    int bad = 0;
+    double worst = 0;
+    for (int s = 0; s < HS_STYLE_COUNT; ++s) {
+        HsPreset p = base_preset(s, 36.0f, 8);
+        p.bands = 6;
+        p.cross_hz[0] = 100; p.cross_hz[1] = 400; p.cross_hz[2] = 1500;
+        p.cross_hz[3] = 5000; p.cross_hz[4] = 10000;
+        for (int b = 0; b < 6; ++b) { p.band[b] = p.band[0]; p.band[b].style = s; }
+        HsState st;
+        setup(&st, &p);
+        float buf[2 * 2048];
+        srand(99 + s);
+        for (int i = 0; i < 2048; ++i) {
+            float v = ((float)rand() / RAND_MAX * 2.0f - 1.0f) * 1.5f;
+            buf[2 * i] = v;
+            buf[2 * i + 1] = -v;
+        }
+        hs_process(&st, buf, 1024);
+        hs_process(&st, buf, 1024);
+        for (int i = 0; i < 4096; ++i) {
+            if (!(buf[i] == buf[i]) || fabsf(buf[i]) > 1e3f) bad++;
+            if (fabsf(buf[i]) > worst) worst = fabsf(buf[i]);
+        }
+    }
+    printf("     extreme drive 36 dB, 6 bands, noise +-1.5: peak %.2f\n", worst);
+    check(bad == 0, "all styles finite and bounded at max drive");
+}
+
+int main(void)
+{
+    printf("== crossover\n");   test_crossover();
+    printf("== latency\n");     test_latency();
+    printf("== styles\n");      test_styles();
+    printf("== levels\n");      test_levels();
+    printf("== mix/tone/dc\n"); test_mix_tone_dc();
+    printf("== aliasing\n");    test_alias();
+    printf("== stability\n");   test_stability();
+    printf(fails ? "\n%d FAILED\n" : "\nall checks passed\n", fails);
+    return fails ? 1 : 0;
+}

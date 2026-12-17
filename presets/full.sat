@@ -1,0 +1,4 @@
+# full: single band subtle mastering tube
+oversample = 8
+output = 0.0
+band = tube_clean 4.0 0.6 1.0 0.0 0.5 1.0 0.0

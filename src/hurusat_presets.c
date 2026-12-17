@@ -1,0 +1,215 @@
+/* hurusat_presets.c - preset struct defaults, text parser, lookup. */
+#include "hurusat_dsp.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <math.h>
+
+static float clampf(float x, float lo, float hi)
+{
+    if (!(x == x)) return lo; /* NaN */
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+void hs_preset_default(HsPreset *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->bands = 1;
+    p->oversample = 4;
+    p->output_db = 0.0f;
+    p->solo = -1;
+    for (int i = 0; i < HS_MAX_SPLITS; ++i) p->cross_hz[i] = 0.0f;
+    p->cross_hz[0] = 120.0f;
+    p->cross_hz[1] = 600.0f;
+    p->cross_hz[2] = 2500.0f;
+    p->cross_hz[3] = 8000.0f;
+    p->cross_hz[4] = 12000.0f;
+    for (int b = 0; b < HS_MAX_BANDS; ++b) {
+        HsBandParam *bp = &p->band[b];
+        bp->style = HS_TUBE_CLEAN;
+        bp->drive_db = 6.0f;
+        bp->mix = 1.0f;
+        bp->bass_db = 0.0f;
+        bp->mid_db = 0.0f;
+        bp->treble_db = 0.0f;
+        bp->pres_db = 0.0f;
+        bp->level_db = 0.0f;
+    }
+}
+
+void hs_preset_clamp(HsPreset *p)
+{
+    if (p->bands < 1) p->bands = 1;
+    if (p->bands > HS_MAX_BANDS) p->bands = HS_MAX_BANDS;
+    if (p->oversample != 1 && p->oversample != 2 && p->oversample != 4 &&
+        p->oversample != 8)
+        p->oversample = 4;
+    p->output_db = clampf(p->output_db, -60.0f, 18.0f);
+    if (p->solo < -1 || p->solo >= p->bands) p->solo = -1;
+    float prev = 20.0f;
+    for (int s = 0; s < p->bands - 1; ++s) {
+        float f = p->cross_hz[s];
+        if (!(f > prev)) f = prev * 2.0f; /* keep splits ordered and increasing */
+        if (f > 20000.0f) f = 20000.0f;
+        p->cross_hz[s] = f;
+        prev = f;
+    }
+    for (int b = 0; b < HS_MAX_BANDS; ++b) {
+        HsBandParam *bp = &p->band[b];
+        if (bp->style < 0 || bp->style >= HS_STYLE_COUNT) bp->style = HS_TUBE_CLEAN;
+        bp->drive_db = clampf(bp->drive_db, 0.0f, 36.0f);
+        bp->mix = clampf(bp->mix, 0.0f, 1.0f);
+        bp->bass_db = clampf(bp->bass_db, -15.0f, 15.0f);
+        bp->mid_db = clampf(bp->mid_db, -15.0f, 15.0f);
+        bp->treble_db = clampf(bp->treble_db, -15.0f, 15.0f);
+        bp->pres_db = clampf(bp->pres_db, -15.0f, 15.0f);
+        bp->level_db = clampf(bp->level_db, -60.0f, 18.0f);
+    }
+}
+
+static char *trim(char *s)
+{
+    while (*s && isspace((unsigned char)*s)) s++;
+    char *e = s + strlen(s);
+    while (e > s && isspace((unsigned char)e[-1])) *--e = 0;
+    return s;
+}
+
+int hs_preset_parse_file(const char *path, HsPreset *p, char *err, size_t errn)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        if (err) snprintf(err, errn, "cannot open %s", path);
+        return -1;
+    }
+    hs_preset_default(p);
+    int nbands = 0;
+    char line[512];
+    int lineno = 0;
+    while (fgets(line, sizeof(line), f)) {
+        lineno++;
+        char *hash = strchr(line, '#');
+        if (hash) *hash = 0;
+        char *s = trim(line);
+        if (!*s) continue;
+        char *eq = strchr(s, '=');
+        if (!eq) {
+            if (err) snprintf(err, errn, "%s:%d: expected key = value", path, lineno);
+            fclose(f);
+            return -1;
+        }
+        *eq = 0;
+        char *key = trim(s);
+        char *val = trim(eq + 1);
+
+        if (!strcmp(key, "cross")) {
+            char *save = NULL;
+            int i = 0;
+            for (char *tok = strtok_r(val, " ,", &save); tok && i < HS_MAX_SPLITS;
+                 tok = strtok_r(NULL, " ,", &save), ++i) {
+                p->cross_hz[i] = (float)atof(tok);
+            }
+            /* fill unspecified splits up to the 12 kHz top end */
+            while (i < HS_MAX_SPLITS) {
+                float prev = i > 0 ? p->cross_hz[i - 1] : 40.0f;
+                p->cross_hz[i] = prev > 0 ? prev * 2.0f : 80.0f;
+                i++;
+            }
+        } else if (!strcmp(key, "oversample")) {
+            p->oversample = atoi(val);
+        } else if (!strcmp(key, "output")) {
+            p->output_db = (float)atof(val);
+        } else if (!strcmp(key, "solo")) {
+            p->solo = atoi(val);
+        } else if (!strcmp(key, "band")) {
+            if (nbands >= HS_MAX_BANDS) {
+                if (err) snprintf(err, errn, "%s:%d: too many bands (max %d)",
+                                  path, lineno, HS_MAX_BANDS);
+                fclose(f);
+                return -1;
+            }
+            char st[64];
+            float d = 6, m = 1, ba = 0, mi = 0, tr = 0, pr = 0, lv = 0;
+            int got = sscanf(val, "%63s %f %f %f %f %f %f %f",
+                             st, &d, &m, &ba, &mi, &tr, &pr, &lv);
+            if (got < 1) {
+                if (err) snprintf(err, errn, "%s:%d: band needs a style", path, lineno);
+                fclose(f);
+                return -1;
+            }
+            int style = hs_style_from_name(st);
+            if (style < 0) {
+                if (err) snprintf(err, errn, "%s:%d: unknown style '%s'", path, lineno, st);
+                fclose(f);
+                return -1;
+            }
+            HsBandParam *bp = &p->band[nbands++];
+            bp->style = style;
+            bp->drive_db = d;
+            bp->mix = m;
+            bp->bass_db = ba;
+            bp->mid_db = mi;
+            bp->treble_db = tr;
+            bp->pres_db = pr;
+            bp->level_db = lv;
+        } else {
+            if (err) snprintf(err, errn, "%s:%d: unknown key '%s'", path, lineno, key);
+            fclose(f);
+            return -1;
+        }
+    }
+    fclose(f);
+    if (nbands > 0) p->bands = nbands;
+    hs_preset_clamp(p);
+    return 0;
+}
+
+int hs_preset_path(const char *name, char *buf, size_t n)
+{
+    if (strchr(name, '/')) { /* explicit path */
+        snprintf(buf, n, "%s", name);
+        return 0;
+    }
+    snprintf(buf, n, "presets/%s.sat", name);
+    FILE *f = fopen(buf, "r");
+    if (f) { fclose(f); return 0; }
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && *xdg)
+        snprintf(buf, n, "%s/hurusat/presets/%s.sat", xdg, name);
+    else
+        snprintf(buf, n, "%s/.config/hurusat/presets/%s.sat",
+                 getenv("HOME") ? getenv("HOME") : ".", name);
+    f = fopen(buf, "r");
+    if (f) { fclose(f); return 0; }
+    return -1;
+}
+
+void hs_preset_print(const HsPreset *p, void (*out)(const char *line, void *ud),
+                     void *ud)
+{
+    char line[512];
+    snprintf(line, sizeof(line), "oversample = %d", p->oversample);
+    out(line, ud);
+    snprintf(line, sizeof(line), "output = %.1f", p->output_db);
+    out(line, ud);
+    if (p->solo >= 0) {
+        snprintf(line, sizeof(line), "solo = %d", p->solo);
+        out(line, ud);
+    }
+    char cross[128];
+    size_t pos = 0;
+    for (int i = 0; i < p->bands - 1 && i < HS_MAX_SPLITS; ++i)
+        pos += (size_t)snprintf(cross + pos, sizeof(cross) - pos, "%s%.0f",
+                                i ? " " : "", p->cross_hz[i]);
+    snprintf(line, sizeof(line), "cross = %s", cross);
+    out(line, ud);
+    for (int b = 0; b < p->bands; ++b) {
+        const HsBandParam *bp = &p->band[b];
+        snprintf(line, sizeof(line), "band = %s %.1f %.2f %.1f %.1f %.1f %.1f %.1f",
+                 hs_style_name(bp->style), bp->drive_db, bp->mix, bp->bass_db,
+                 bp->mid_db, bp->treble_db, bp->pres_db, bp->level_db);
+        out(line, ud);
+    }
+}

@@ -1,0 +1,7 @@
+# mangle: creative styles, 3 bands
+oversample = 8
+output = -3.0
+cross = 250 1500
+band = foldback 12.0 0.8 3.0 0.0 -2.0 0.0 -2.0
+band = rectify 14.0 0.7 0.0 2.0 0.0 0.0 -3.0
+band = destroy 9.0 0.45 0.0 0.0 0.0 0.0 -1.0

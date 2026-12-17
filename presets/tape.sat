@@ -1,0 +1,6 @@
+# tape: two-band warm/pushed tape
+oversample = 4
+output = 0.0
+cross = 800
+band = tape_warm 8.0 0.8 1.0 0.0 -1.0 0.0 -1.0
+band = tape_extreme 9.0 0.6 0.0 0.0 0.0 1.0 -1.5

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# C-side verification for hurusat: build, numeric harness, CLI paths, presets,
+# and an ffmpeg file round-trip.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+make -j"$(nproc)" >/dev/null
+echo "== harness (crossover, latency, styles, levels, mix/tone/DC, alias, stability)"
+./tools/sat_harness
+
+echo "== presets parse and print-config"
+for p in presets/*.sat; do
+    ./hurusat --print-config --config "$p" >/dev/null
+    echo "ok  $p"
+done
+
+echo "== CLI raw: preset 'full' adds distortion to a 1 kHz tone"
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+python3 - "$tmp" <<'PY'
+import math, sys, array
+tmp = sys.argv[1]
+fs, n = 48000, 48000
+st = array.array('f', [0.0]*(2*n))
+x = [0.2*math.sin(2*math.pi*1000*i/fs) for i in range(n)]
+st[0::2] = array.array('f', x); st[1::2] = array.array('f', x)
+open(tmp+'/in.raw','wb').write(st.tobytes())
+PY
+./hurusat --raw --rate 48000 --preset full < "$tmp/in.raw" > "$tmp/out.raw"
+./hurusat --raw --rate 48000 --preset full --oversample 1 < "$tmp/in.raw" > "$tmp/out1x.raw"
+python3 - "$tmp" <<'PY'
+import sys, array, math
+tmp = sys.argv[1]
+def load(p):
+    a = array.array('f'); a.frombytes(open(p,'rb').read()); return a[0::2]
+a, b, c = load(tmp+'/in.raw'), load(tmp+'/out.raw'), load(tmp+'/out1x.raw')
+seg = slice(12000, 36000)
+pa = sum(v*v for v in a[seg]); pb = sum(v*v for v in b[seg]); pc = sum(v*v for v in c[seg])
+print(f"ok  rms in {10*math.log10(pa/24000):.2f} dB, out {10*math.log10(pb/24000):.2f} dB, out@1x {10*math.log10(pc/24000):.2f} dB")
+assert 0.7 < pb/pa < 1.6, pb/pa
+# THD of the rendered tone: 24000 samples = 500 whole cycles of 1 kHz, so
+# every harmonic bin is exact
+def amp(sig, m):
+    s = t = 0.0
+    for i in range(24000, 48000):
+        ph = 2*math.pi*m*1000*i/48000
+        s += sig[i]*math.cos(ph); t += sig[i]*math.sin(ph)
+    return math.hypot(s, t)
+f1 = amp(b, 1)
+harm = math.sqrt(sum(amp(b, m)**2 for m in range(2, 11)))
+thd = 100*harm/f1
+f1_1x = amp(c, 1)
+harm_1x = math.sqrt(sum(amp(c, m)**2 for m in range(2, 11)))
+print(f"ok  preset 'full' THD {thd:.2f} % at 8x, {100*harm_1x/f1_1x:.2f} % at 1x")
+assert thd > 0.5
+PY
+
+echo "== ffmpeg round-trip: wav in -> wav out"
+ffmpeg -v error -y -f f32le -ar 48000 -ac 2 -i "$tmp/in.raw" "$tmp/in.wav"
+./hurusat --preset crunch "$tmp/in.wav" "$tmp/out.wav"
+ffprobe -v error -show_entries stream=sample_rate,channels,duration -of default=nw=1 "$tmp/out.wav" | sed 's/^/     /'
+python3 - "$tmp" <<'PY'
+import sys, subprocess, array
+tmp = sys.argv[1]
+out = subprocess.run(['ffmpeg','-v','error','-i',tmp+'/out.wav','-f','f32le','-'],capture_output=True).stdout
+a = array.array('f'); a.frombytes(out)
+assert len(a) > 48000
+peak = max(abs(v) for v in a)
+print(f"ok  rendered {len(a)//2} frames, peak {20*__import__('math').log10(peak+1e-12):.1f} dB")
+assert 0.01 < peak < 8.0
+PY
+
+echo "all CLI checks passed"

@@ -1,0 +1,379 @@
+#include "hurusat_dsp.h"
+
+#include <math.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* ---- halfband kernels ---------------------------------------------------
+ * Two sizes: the stage touching the base rate must not fold audio-band
+ * harmonics back (95-tap Blackman: flat to 22 kHz, -78 dB by 27 kHz); the
+ * outer stages sit far above the audio band and use 31 taps. */
+
+#define HS_K_SHORT 1
+#define HS_K_LONG  0
+static float g_E[2][HS_HB_M];
+static float g_O[2][HS_HB_M];
+static float g_C[2];
+static int   g_M[2];       /* phase-kernel length per size */
+static int   g_mask[2];    /* ring mask covering g_M */
+static int   g_kernels_ready;
+
+static void build_kernel(int set, int N)
+{
+    double h[128];
+    int c = (N - 1) / 2;
+    for (int k = 0; k < N; ++k) {
+        double x = (k - c) * 0.5;
+        double sg = fabs(x) < 1e-12 ? 1.0 : sin(M_PI * x) / (M_PI * x);
+        double w = 0.42 - 0.5 * cos(2.0 * M_PI * k / (N - 1))
+                 + 0.08 * cos(4.0 * M_PI * k / (N - 1));
+        h[k] = sg * w;
+    }
+    int M = (N + 1) / 2;
+    int mask = 64;
+    for (int j = 0; j < M; ++j) g_E[set][j] = (float)h[2 * j];
+    for (int j = 0; j < M - 1; ++j) g_O[set][j] = (float)h[2 * j + 1];
+    g_O[set][M - 1] = 0.0f;
+    g_C[set] = (float)h[c];
+    g_M[set] = M;
+    g_mask[set] = mask - 1;
+}
+
+static void build_kernels(void)
+{
+    if (g_kernels_ready) return;
+    build_kernel(HS_K_LONG, 95);
+    build_kernel(HS_K_SHORT, 31);
+    g_kernels_ready = 1;
+}
+
+/* Upsample by 2: one input sample -> two output samples (E phase, centre). */
+static inline void hb_up(HsHb *hb, int set, float x, float *out)
+{
+    int M = g_M[set], mask = g_mask[set];
+    hb->hist[hb->pos & mask] = x;
+    hb->pos++;
+    int p = hb->pos;
+    const float *e = hb->hist;
+    float a = 0.0f;
+    for (int j = 0; j < M; ++j)
+        a += g_E[set][j] * e[(p - 1 - j) & mask];
+    int cd = ((M * 2 - 1) / 2 - 1) / 2; /* centre-tap delay in input samples */
+    out[0] = a;
+    out[1] = g_C[set] * e[(p - 1 - cd) & mask];
+}
+
+/* Downsample by 2: two input samples -> one output sample.
+ * y[n] = sum_j E[j]*v[n-j] + sum_j O[j]*w[n-1-j], halfband DC gain 2 -> 0.5. */
+static inline float hb_down(HsHb *hb, int set, float u0, float u1)
+{
+    int M = g_M[set], mask = g_mask[set];
+    hb->hist[hb->pos & mask] = u0;
+    hb->hist2[hb->pos & mask] = u1;
+    hb->pos++;
+    int p = hb->pos;
+    float y = 0.0f;
+    for (int j = 0; j < M; ++j)
+        y += g_E[set][j] * hb->hist[(p - 1 - j) & mask];
+    for (int j = 0; j < M; ++j)
+        y += g_O[set][j] * hb->hist2[(p - 2 - j) & mask];
+    return 0.5f * y;
+}
+
+/* ---- biquads ------------------------------------------------------------ */
+
+static void bq_identity(HsBqC *c)
+{
+    c->b0 = 1.0; c->b1 = 0.0; c->b2 = 0.0; c->a1 = 0.0; c->a2 = 0.0;
+}
+
+static void bq_norm(HsBqC *c, double b0, double b1, double b2,
+                    double a0, double a1, double a2)
+{
+    c->b0 = b0 / a0; c->b1 = b1 / a0; c->b2 = b2 / a0;
+    c->a1 = a1 / a0; c->a2 = a2 / a0;
+}
+
+static double clampd(double x, double lo, double hi)
+{
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+static void bq_lp(HsBqC *c, double fc, double q, int fs)
+{
+    double f = clampd(fc, 10.0, 0.45 * fs);
+    double w0 = 2.0 * M_PI * f / fs;
+    double cs = cos(w0), sn = sin(w0);
+    double alpha = sn / (2.0 * q);
+    bq_norm(c, (1 - cs) * 0.5, 1 - cs, (1 - cs) * 0.5,
+            1 + alpha, -2 * cs, 1 - alpha);
+}
+
+static void bq_hp(HsBqC *c, double fc, double q, int fs)
+{
+    double f = clampd(fc, 10.0, 0.45 * fs);
+    double w0 = 2.0 * M_PI * f / fs;
+    double cs = cos(w0), sn = sin(w0);
+    double alpha = sn / (2.0 * q);
+    bq_norm(c, (1 + cs) * 0.5, -(1 + cs), (1 + cs) * 0.5,
+            1 + alpha, -2 * cs, 1 - alpha);
+}
+
+static void bq_shelf(HsBqC *c, double fc, double q, double gain_db, int fs, int high)
+{
+    if (fabs(gain_db) < 0.01) { bq_identity(c); return; }
+    double f = clampd(fc, 10.0, 0.45 * fs);
+    double w0 = 2.0 * M_PI * f / fs;
+    double cs = cos(w0), sn = sin(w0);
+    double A = pow(10.0, gain_db / 40.0);
+    double alpha = sn / (2.0 * q);
+    double sqA = sqrt(A);
+    double b0, b1, b2, a0, a1, a2;
+    if (!high) {
+        b0 = A * ((A + 1) - (A - 1) * cs + 2 * sqA * alpha);
+        b1 = 2 * A * ((A - 1) - (A + 1) * cs);
+        b2 = A * ((A + 1) - (A - 1) * cs - 2 * sqA * alpha);
+        a0 = (A + 1) + (A - 1) * cs + 2 * sqA * alpha;
+        a1 = -2 * ((A - 1) + (A + 1) * cs);
+        a2 = (A + 1) + (A - 1) * cs - 2 * sqA * alpha;
+    } else {
+        b0 = A * ((A + 1) + (A - 1) * cs + 2 * sqA * alpha);
+        b1 = -2 * A * ((A - 1) + (A + 1) * cs);
+        b2 = A * ((A + 1) + (A - 1) * cs - 2 * sqA * alpha);
+        a0 = (A + 1) - (A - 1) * cs + 2 * sqA * alpha;
+        a1 = 2 * ((A - 1) - (A + 1) * cs);
+        a2 = (A + 1) - (A - 1) * cs - 2 * sqA * alpha;
+    }
+    bq_norm(c, b0, b1, b2, a0, a1, a2);
+}
+
+/* LR4 split sum identity (verified against closed form): LP4 + HP4 equals a
+ * single 2nd-order allpass biquad at fc with Q = 1/sqrt2, not two cascaded. */
+static void bq_lr_allpass(HsBqC *c, double fc, double q, int fs)
+{
+    double f = clampd(fc, 10.0, 0.45 * fs);
+    double w0 = 2.0 * M_PI * f / fs;
+    double cs = cos(w0), sn = sin(w0);
+    double alpha = sn / (2.0 * q);
+    bq_norm(c, 1 - alpha, -2 * cs, 1 + alpha, 1 + alpha, -2 * cs, 1 - alpha);
+}
+
+static void bq_bell(HsBqC *c, double fc, double q, double gain_db, int fs)
+{
+    if (fabs(gain_db) < 0.01) { bq_identity(c); return; }
+    double f = clampd(fc, 10.0, 0.45 * fs);
+    double w0 = 2.0 * M_PI * f / fs;
+    double cs = cos(w0), sn = sin(w0);
+    double A = pow(10.0, gain_db / 40.0);
+    double alpha = sn / (2.0 * q);
+    bq_norm(c, 1 + alpha * A, -2 * cs, 1 - alpha * A,
+            1 + alpha / A, -2 * cs, 1 - alpha / A);
+}
+
+static inline float bq_tick(const HsBqC *c, HsBqSf *s, float x)
+{
+    double y = c->b0 * x + s->z1;
+    s->z1 = c->b1 * x - c->a1 * y + s->z2;
+    s->z2 = c->b2 * x - c->a2 * y;
+    return (float)y;
+}
+
+/* ---- lifecycle ---------------------------------------------------------- */
+
+static void state_zero(HsState *s)
+{
+    memset(s, 0, sizeof(*s));
+}
+
+int hs_init(HsState *s, int fs, int ch)
+{
+    build_kernels();
+    state_zero(s);
+    s->fs = fs > 0 ? fs : 48000;
+    s->ch = ch == 1 ? 1 : 2;
+    HsPreset def;
+    hs_preset_default(&def);
+    hs_apply(s, &def);
+    return 0;
+}
+
+double hs_os_latency(int os)
+{
+    int k = 0;
+    while ((1 << k) < os) k++;
+    double lat = 0.0;
+    for (int i = 0; i < k; ++i) {
+        double d = i == 0 ? 23.5 : 7.5; /* long stage nearest base, then short */
+        lat += 2.0 * d / (double)(1 << i);
+    }
+    return lat;
+}
+
+
+void hs_apply(HsState *s, const HsPreset *in)
+{
+    HsPreset p = *in;
+    hs_preset_clamp(&p);
+    s->cur = p;
+    int k = 0;
+    while ((1 << k) < p.oversample) k++;
+    s->os_stages = k;
+    s->dry_lat = hs_os_latency(1 << k);
+
+    for (int sp = 0; sp < HS_MAX_SPLITS; ++sp) {
+        double fc = p.cross_hz[sp];
+        for (int c = 0; c < 2; ++c) {
+            /* LR4 = two identical 2nd-order Butterworth sections */
+            bq_lp(&s->xlp_c[sp][c], fc, 0.7071067811865476, s->fs);
+            bq_hp(&s->xhp_c[sp][c], fc, 0.7071067811865476, s->fs);
+            bq_lr_allpass(&s->ap_c[sp][c], fc, 0.7071067811865476, s->fs);
+        }
+    }
+    for (int b = 0; b < HS_MAX_BANDS; ++b) {
+        const HsBandParam *bp = &p.band[b];
+        bq_shelf(&s->tone_c[b][0], 100.0, 0.7071067811865476, bp->bass_db, s->fs, 0);
+        bq_bell (&s->tone_c[b][1], 900.0, 0.7, bp->mid_db, s->fs);
+        bq_shelf(&s->tone_c[b][2], 3500.0, 0.7071067811865476, bp->treble_db, s->fs, 1);
+        bq_bell (&s->tone_c[b][3], 5500.0, 1.0, bp->pres_db, s->fs);
+    }
+}
+
+
+/* ---- process ------------------------------------------------------------ */
+
+static inline float frac_delay(HsBandCh *bc, float x, double lat)
+{
+    const int N = 128;
+    bc->dline[bc->dpos & (N - 1)] = x;
+    int dpos = bc->dpos;
+    bc->dpos++;
+    int i = (int)lat;
+    double f = lat - (double)i;
+    if (i < 0) i = 0;
+    if (i > N - 2) i = N - 2;
+    float a = bc->dline[(dpos - i) & (N - 1)];
+    float b = bc->dline[(dpos - i - 1) & (N - 1)];
+    return (float)(a * (1.0 - f) + b * f);
+}
+
+static float band_shape_os(HsBandCh *bc, float u, int style, float drive_db,
+                           int stages)
+{
+    float bufA[8], bufB[8];
+    float *src = bufA, *dst = bufB;
+    int n = 1;
+    src[0] = u;
+    for (int st = 0; st < stages; ++st) {
+        int set = st == 0 ? HS_K_LONG : HS_K_SHORT;
+        for (int i = 0; i < n; ++i) hb_up(&bc->up[st], set, src[i], dst + 2 * i);
+        float *t = src; src = dst; dst = t;
+        n *= 2;
+    }
+    for (int i = 0; i < n; ++i) src[i] = hs_shape(style, src[i], &bc->sh, drive_db);
+    /* downsample: stages run from highest rate down */
+    for (int st = stages - 1; st >= 0; --st) {
+        int set = st == 0 ? HS_K_LONG : HS_K_SHORT;
+        int np = n / 2;
+        for (int i = 0; i < np; ++i)
+            dst[i] = hb_down(&bc->dn[st], set, src[2 * i], src[2 * i + 1]);
+        float *t = src; src = dst; dst = t;
+        n = np;
+    }
+    return src[0];
+}
+
+void hs_process(HsState *s, float *buf, int frames)
+{
+    const HsPreset *p = &s->cur;
+    const int ch = s->ch;
+    const int nb = p->bands;
+    const int stages = s->os_stages;
+    const float out_gain = powf(10.0f, p->output_db / 20.0f);
+    const float dc_R = 1.0f - (float)(2.0 * M_PI * 20.0 / (double)s->fs);
+
+    /* per-band cached gains */
+    float drv[HS_MAX_BANDS], mix[HS_MAX_BANDS], lvl[HS_MAX_BANDS];
+    for (int b = 0; b < nb; ++b) {
+        drv[b] = powf(10.0f, p->band[b].drive_db / 20.0f);
+        mix[b] = p->band[b].mix;
+        lvl[b] = powf(10.0f, p->band[b].level_db / 20.0f);
+    }
+
+    for (int n = 0; n < frames; ++n) {
+        for (int c = 0; c < ch; ++c) {
+            float *px = &buf[(size_t)n * ch + c];
+            float x = *px;
+            float bs[HS_MAX_BANDS];
+            float rem = x;
+            for (int sp = 0; sp < nb - 1; ++sp) {
+                float lp = rem, hp = rem;
+                for (int sec = 0; sec < 2; ++sec) {
+                    lp = bq_tick(&s->xlp_c[sp][c], &s->xlp[sp][c][sec], lp);
+                    hp = bq_tick(&s->xhp_c[sp][c], &s->xhp[sp][c][sec], hp);
+                }
+                bs[sp] = lp;
+                rem = hp;
+            }
+            bs[nb - 1] = rem;
+
+            /* phase-align shallower bands: band k goes through the LR4
+             * allpass of every deeper split j > k */
+            for (int k = 0; k < nb - 1; ++k) {
+                float y = bs[k];
+                for (int j = k + 1; j < nb - 1; ++j)
+                    y = bq_tick(&s->ap_c[j][c], &s->ap[k][j][c], y);
+                bs[k] = y;
+            }
+
+            float sum = 0.0f;
+            for (int b = 0; b < nb; ++b) {
+                HsBandCh *bc = &s->bch[b][c];
+                const HsBandParam *bp = &p->band[b];
+                float in = bs[b];
+                if (p->solo >= 0 && p->solo != b) {
+                    /* keep filter/shaper states moving for a click-free solo,
+                     * but do not contribute to the output */
+                    if (bp->style != HS_CLEAN && mix[b] > 0.0f) {
+                        (void)frac_delay(bc, in, s->dry_lat);
+                        (void)band_shape_os(bc, in * drv[b], bp->style,
+                                            bp->drive_db, stages);
+                    }
+                    continue;
+                }
+                float dry;
+                if (bp->style == HS_CLEAN) {
+                    dry = in;
+                    bc->dline[bc->dpos & 127] = in;
+                    bc->dpos++;
+                } else {
+                    dry = frac_delay(bc, in, s->dry_lat);
+                }
+                float proc = dry;
+                if (bp->style != HS_CLEAN && mix[b] > 0.0f) {
+                    proc = band_shape_os(bc, in * drv[b], bp->style,
+                                         bp->drive_db, stages);
+                    /* DC blocker (removes asymmetry offset / rectify DC) */
+                    float y = proc - bc->dc_x1 + dc_R * bc->dc_y1;
+                    bc->dc_x1 = proc;
+                    bc->dc_y1 = y;
+                    proc = y;
+                    for (int t = 0; t < 4; ++t)
+                        proc = bq_tick(&s->tone_c[b][t], &bc->tone[t], proc);
+                } else if (bp->style == HS_CLEAN) {
+                    for (int t = 0; t < 4; ++t)
+                        proc = bq_tick(&s->tone_c[b][t], &bc->tone[t], proc);
+                } else {
+                    /* mix == 0 with a style: keep tone state fed by dry */
+                    for (int t = 0; t < 4; ++t)
+                        proc = bq_tick(&s->tone_c[b][t], &bc->tone[t], proc);
+                }
+                float y = (dry * (1.0f - mix[b]) + proc * mix[b]) * lvl[b];
+                sum += y;
+            }
+            *px = sum * out_gain;
+        }
+    }
+}
