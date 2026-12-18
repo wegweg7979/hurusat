@@ -16,11 +16,13 @@
 
 #define HS_BINS        96
 #define HS_FFT_N       4096
-#define HS_SHARED_MAGIC 0x48535532u /* "HSU2" (layout changed with dyn/fb fields) */
+#define HS_SHARED_MAGIC 0x48535533u /* "HSU3" (schema bumped: bypassed flag) */
+#define HS_SCHEMA       2u
 
 typedef struct {
     unsigned int magic;
     int fs;
+    uint32_t schema;
 
     /* ---- parameters, written by the GUI under `seq` ---- */
     volatile unsigned int seq;
@@ -29,6 +31,7 @@ typedef struct {
     /* ---- what the engine is doing, written under `pseq` ---- */
     volatile unsigned int pseq;
     int running;
+    int bypassed;             /* set by the plugin while its bypass port is up */
     unsigned long long frames;
     float in_level_db, out_level_db;
     float in_bins_db[HS_BINS];

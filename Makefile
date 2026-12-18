@@ -10,7 +10,7 @@ CONFDIR   ?= $(HOME)/.config/hurusat/presets
 SRC  = src/hurusat_dsp.c src/hurusat_models.c src/hurusat_presets.c
 HDRS = src/hurusat_dsp.h
 
-all: hurusat hurusat.so tools/sat_harness
+all: hurusat hurusat.so tools/sat_harness tools/shared_lifecycle_check
 
 hurusat: src/hurusat_cli.c $(SRC) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ src/hurusat_cli.c $(SRC) $(LDLIBS)
@@ -31,6 +31,11 @@ tools/hs_host_check: tools/hs_host_check.c $(SRC) src/hurusat_shared.c \
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/hs_host_check.c $(SRC) \
 	    src/hurusat_shared.c -ldl $(LDLIBS)
 
+tools/shared_lifecycle_check: tools/shared_lifecycle_check.c $(SRC) \
+        src/hurusat_shared.c $(HDRS) src/hurusat_shared.h
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/shared_lifecycle_check.c $(SRC) \
+	    src/hurusat_shared.c $(LDLIBS)
+
 install: all
 	install -Dm755 hurusat $(BINDIR)/hurusat
 	install -Dm755 hurusat.so $(LADSPADIR)/hurusat.so
@@ -45,7 +50,8 @@ install-gui: bin/gui-build
 	install -m 644 pkgbuild/hurusat-gui.svg $(ICONDIR)/hurusat-gui.svg
 
 clean:
-	rm -f hurusat hurusat.so tools/sat_harness tools/hs_host_check
+	rm -f hurusat hurusat.so tools/sat_harness tools/hs_host_check \
+	      tools/shared_lifecycle_check
 	rm -rf build
 
 DATADIR   ?= $(PREFIX)/share

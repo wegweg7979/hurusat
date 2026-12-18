@@ -33,6 +33,7 @@ typedef struct {
     unsigned long fs;
     int ch;
     int ready;
+    int bypassed;            /* bypass port state, published to the GUI */
     unsigned last_seq;
     unsigned long long frames;
     LADSPA_Data *port[8];
@@ -76,6 +77,7 @@ static void publish(Plugin *p)
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     sh->fs = (int)p->fs;
     sh->running = 1;
+    sh->bypassed = p->bypassed;
     sh->frames = p->frames;
     if (p->bins_valid) {
         memcpy((void *)sh->in_bins_db, p->in_bins, sizeof(p->in_bins));
@@ -142,6 +144,7 @@ static void hs_run(LADSPA_Handle inst, unsigned long SampleCount)
     LADSPA_Data *bypass = p->port[4];
     if (!inL || !inR || !outL || !outR) return;
     const int byp = bypass && *bypass > 0.5f;
+    p->bypassed = byp;
     ensure_shared(p);
 
     /* live parameters from the shared file (seqlock snapshot); only re-derive
@@ -168,7 +171,7 @@ static void hs_run(LADSPA_Handle inst, unsigned long SampleCount)
             if (!isfinite(r)) r = 0.0f;
             p->in_buf[2 * i] = l;
             p->in_buf[2 * i + 1] = r;
-            p->mono_in[i] = 0.5f * (l + r);
+            if (!byp) p->mono_in[i] = 0.5f * (l + r);
         }
 
         if (!byp) hs_process(&p->dsp, p->in_buf, (int)n);
@@ -176,27 +179,38 @@ static void hs_run(LADSPA_Handle inst, unsigned long SampleCount)
         for (unsigned long i = 0; i < n; ++i) {
             outL[done + i] = p->in_buf[2 * i];
             outR[done + i] = p->in_buf[2 * i + 1];
+            if (byp) continue;
             p->mono_out[i] = 0.5f * (p->in_buf[2 * i] + p->in_buf[2 * i + 1]);
             p->in_sq += (double)inL[done + i] * inL[done + i];
             p->out_sq += (double)outL[done + i] * outL[done + i];
         }
-        p->meter_frames += (int)n;
+        p->meter_frames += byp ? 0 : (int)n;
 
         int fresh = 0;
-        if (hs_spec_push(&p->spec_in, p->mono_in, (int)n, p->in_bins)) fresh = 1;
-        if (hs_spec_push(&p->spec_out, p->mono_out, (int)n, p->out_bins)) fresh = 1;
-        if (fresh) p->bins_valid = 1;
+        if (!byp) {
+            if (hs_spec_push(&p->spec_in, p->mono_in, (int)n, p->in_bins)) fresh = 1;
+            if (hs_spec_push(&p->spec_out, p->mono_out, (int)n, p->out_bins)) fresh = 1;
+            if (fresh) p->bins_valid = 1;
+        } else {
+            p->bins_valid = 0;
+            p->has_level = 0;
+            p->in_sq = p->out_sq = 0.0;
+        }
 
         done += n;
     }
 
-    if (p->meter_frames > 0) {
+    if (!byp && p->meter_frames > 0) {
         double isq = p->in_sq / p->meter_frames, osq = p->out_sq / p->meter_frames;
         p->in_level_db = (float)(10.0 * log10(isq + 1e-30));
         p->out_level_db = (float)(10.0 * log10(osq + 1e-30));
         p->has_level = 1;
         p->in_sq = p->out_sq = 0.0;
         p->meter_frames = 0;
+    } else {
+        p->has_level = 0;
+        p->meter_frames = 0;
+        p->in_sq = p->out_sq = 0.0;
     }
     p->frames += (unsigned long long)SampleCount;
     publish(p);

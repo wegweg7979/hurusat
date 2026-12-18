@@ -83,6 +83,9 @@ echo "== LADSPA host wrapper (bit-identical, live edit, bypass, meters)"
 make -j"$(nproc)" hurusat.so tools/hs_host_check >/dev/null
 ./tools/hs_host_check ./hurusat.so
 
+echo "== shared-file lifecycle (legacy migration/backup, short file, corrupt)"
+./tools/shared_lifecycle_check
+
 echo "== PipeWire config against a private host (port map, controls)"
 bash bin/chain-check
 

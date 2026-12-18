@@ -246,6 +246,11 @@ int main(int argc, char **argv)
     for (int i = 0; i < 2 * BLOCK; ++i)
         if (tout[i] != tone[i]) ++bdiff;
     CHECK(bdiff == 0, "bypass transparent (%d differing samples)", bdiff);
+    CHECK(sh->bypassed == 1, "bypassed flag not published (%d)", sh->bypassed);
+    h.bypass = 0.0f;
+    host_block(&h, tone, tout, BLOCK);
+    CHECK(sh->bypassed == 0, "bypassed flag not cleared (%d)", sh->bypassed);
+    printf("ok  bypass transparent + publishes bypassed flag\n");
 
     /* ---- 5b. deactivate clears running ---- */
     host_close(&h);

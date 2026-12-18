@@ -9,13 +9,100 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <unistd.h>
+#include <errno.h>
+#include <time.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
 #define HS_SHARED_SIZE (1u * 1024u * 1024u)
+#define HS_SHARED_MAGIC_LEGACY 0x48535532u /* "HSU2" */
+
+typedef struct {
+    unsigned int magic;
+    int fs;
+    volatile unsigned int seq;
+    HsPreset preset;
+    volatile unsigned int pseq;
+    int running;
+    unsigned long long frames;
+    float in_level_db, out_level_db;
+    float in_bins_db[HS_BINS];
+    float out_bins_db[HS_BINS];
+} LegacyHsShared;
+
+static unsigned hs_open_counter;
+
+static void hs_shared_reset(HsShared *sh)
+{
+    memset(sh, 0, sizeof(*sh));
+    sh->magic = HS_SHARED_MAGIC;
+    sh->schema = HS_SCHEMA;
+    sh->seq = 0;
+    sh->pseq = 0;
+    sh->running = 0;
+    sh->bypassed = 0;
+    hs_preset_default(&sh->preset);
+    hs_preset_clamp(&sh->preset);
+}
+
+static void *hs_shared_map(int fd, size_t size, struct stat *st, int *was_empty)
+{
+    if (fstat(fd, st) != 0) return NULL;
+    *was_empty = (st->st_size == 0);
+    if ((size_t)st->st_size < size) {
+        if (ftruncate(fd, (off_t)size) != 0) return NULL;
+        st->st_size = (off_t)size;
+    }
+    void *mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    return mem == MAP_FAILED ? NULL : mem;
+}
+
+static int hs_make_backup(const char *path, char *out, size_t outsz)
+{
+    for (int i = 0; i < 16; ++i) {
+        int n = snprintf(out, outsz, "%s.bak.%ld.%u", path,
+                         (long)time(NULL), hs_open_counter++);
+        if (n < 0 || n >= (int)outsz) return -1;
+        int fd = open(out, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd >= 0) return fd;
+        if (errno != EEXIST) return -1;
+    }
+    return -1;
+}
+
+static int hs_copy_to(int fd, const void *data, size_t len)
+{
+    const char *p = data;
+    while (len > 0) {
+        ssize_t w = write(fd, p, len);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        p += w; len -= (size_t)w;
+    }
+    return 0;
+}
+
+static void hs_migrate_legacy(HsShared *sh, const LegacyHsShared *old)
+{
+    LegacyHsShared src;
+    memcpy(&src, old, sizeof(src));
+    sh->magic = HS_SHARED_MAGIC;
+    sh->schema = HS_SCHEMA;
+    sh->fs = src.fs;
+    sh->seq = src.seq;
+    sh->preset = src.preset;
+    sh->pseq = src.pseq;
+    sh->running = src.running;
+    sh->bypassed = 0;
+    sh->frames = src.frames;
+    sh->in_level_db = src.in_level_db;
+    sh->out_level_db = src.out_level_db;
+    memcpy(sh->in_bins_db, src.in_bins_db, sizeof(sh->in_bins_db));
+    memcpy(sh->out_bins_db, src.out_bins_db, sizeof(sh->out_bins_db));
+}
 
 int hs_shared_default_path(char *buf, size_t n)
 {
@@ -30,34 +117,84 @@ int hs_shared_default_path(char *buf, size_t n)
 HsShared *hs_shared_open(const char *path, int create)
 {
     if (!path || !*path) return NULL;
-    int flags = create ? (O_RDWR | O_CREAT) : O_RDWR;
-    int fd = open(path, flags, 0600);
-    if (fd < 0) return NULL;
 
-    struct stat st;
-    if (fstat(fd, &st) != 0) { close(fd); return NULL; }
-    if ((size_t)st.st_size < sizeof(HsShared)) {
-        if (!create) { close(fd); return NULL; }
-        if (ftruncate(fd, (off_t)HS_SHARED_SIZE) != 0) { close(fd); return NULL; }
-    }
+    char lockpath[600];
+    int ln = snprintf(lockpath, sizeof(lockpath), "%s.lock", path);
+    if (ln < 0 || ln >= (int)sizeof(lockpath)) return NULL;
+    int lfd = open(lockpath, O_CREAT | O_RDWR, 0600);
+    if (lfd < 0) return NULL;
+    if (flock(lfd, LOCK_EX) != 0) { close(lfd); return NULL; }
 
-    void *mem = mmap(NULL, HS_SHARED_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (mem == MAP_FAILED) return NULL;
+    HsShared *sh = NULL;
+    for (int attempt = 0; attempt < 4 && !sh; ++attempt) {
+        int fd = open(path, O_RDWR | (create ? O_CREAT : 0), 0600);
+        if (fd < 0) {
+            if (errno != ENOENT) break;
+            if (!create) break;
+            continue;
+        }
 
-    HsShared *sh = (HsShared *)mem;
-    if (create && sh->magic != HS_SHARED_MAGIC) {
-        memset(sh, 0, sizeof(*sh));
-        hs_preset_default(&sh->preset);
-        sh->magic = HS_SHARED_MAGIC;
-        sh->seq = 0;
-        sh->pseq = 0;
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    }
-    if (sh->magic != HS_SHARED_MAGIC) {
+        struct stat st;
+        off_t orig_size = 0;
+        int was_empty = 0;
+        if (fstat(fd, &st) == 0) orig_size = st.st_size;
+        void *mem = hs_shared_map(fd, HS_SHARED_SIZE, &st, &was_empty);
+        close(fd);
+        if (!mem) break;
+
+        HsShared *cand = mem;
+        if (cand->magic == HS_SHARED_MAGIC && cand->schema == HS_SCHEMA
+            && (size_t)st.st_size >= sizeof(HsShared)) {
+            sh = cand;
+            break;
+        }
+
+        /* Migrate the previous layout in place, after backing it up. */
+        if (create && cand->magic == HS_SHARED_MAGIC_LEGACY
+            && orig_size >= (off_t)sizeof(LegacyHsShared)) {
+            char bak[600];
+            int bfd = hs_make_backup(path, bak, sizeof(bak));
+            if (bfd < 0) { munmap(mem, HS_SHARED_SIZE); break; }
+            if (hs_copy_to(bfd, mem, HS_SHARED_SIZE) != 0) { close(bfd); munmap(mem, HS_SHARED_SIZE); break; }
+            close(bfd);
+            hs_migrate_legacy(cand, (const LegacyHsShared *)mem);
+            sh = cand;
+            break;
+        }
+
+        if (!create) { munmap(mem, HS_SHARED_SIZE); break; }
+
+        if (was_empty) {
+            hs_shared_reset(cand);
+            sh = cand;
+            break;
+        }
+
         munmap(mem, HS_SHARED_SIZE);
-        return NULL;
+
+        char bak[600];
+        int bn = snprintf(bak, sizeof(bak), "%s.bak.%ld.%u",
+                         path, (long)time(NULL), hs_open_counter++);
+        if (bn < 0 || bn >= (int)sizeof(bak)) break;
+        if (rename(path, bak) != 0) {
+            if (errno == ENOENT) continue;
+            break;
+        }
+        fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST) continue;
+            break;
+        }
+        mem = hs_shared_map(fd, HS_SHARED_SIZE, &st, &was_empty);
+        close(fd);
+        if (!mem) break;
+        hs_shared_reset(mem);
+        sh = mem;
+        break;
     }
+
+    flock(lfd, LOCK_UN);
+    close(lfd);
     return sh;
 }
 
@@ -68,14 +205,14 @@ void hs_shared_close(HsShared *sh)
 
 int hs_shared_initialised(const HsShared *sh)
 {
-    if (!sh || sh->magic != HS_SHARED_MAGIC) return 0;
+    if (!sh || sh->magic != HS_SHARED_MAGIC || sh->schema != HS_SCHEMA) return 0;
     unsigned seq = __atomic_load_n(&sh->seq, __ATOMIC_ACQUIRE);
     return seq != 0;
 }
 
 int hs_shared_read_params(const HsShared *sh, HsPreset *out)
 {
-    if (!sh || !out || sh->magic != HS_SHARED_MAGIC) return 0;
+    if (!sh || !out || sh->magic != HS_SHARED_MAGIC || sh->schema != HS_SCHEMA) return 0;
     for (int attempt = 0; attempt < 8; ++attempt) {
         unsigned s1 = __atomic_load_n(&sh->seq, __ATOMIC_ACQUIRE);
         if (s1 & 1u) continue;
@@ -92,7 +229,7 @@ int hs_shared_read_params(const HsShared *sh, HsPreset *out)
 
 void hs_shared_write_params(HsShared *sh, const HsPreset *p)
 {
-    if (!sh || !p || sh->magic != HS_SHARED_MAGIC) return;
+    if (!sh || !p || sh->magic != HS_SHARED_MAGIC || sh->schema != HS_SCHEMA) return;
     HsPreset tmp = *p;
     hs_preset_clamp(&tmp);
     unsigned s = __atomic_load_n(&sh->seq, __ATOMIC_RELAXED);
