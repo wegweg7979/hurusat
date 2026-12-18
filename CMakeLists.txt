@@ -11,6 +11,14 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# The glue sources live in the huruverb repo. The container build mounts the
+# parent directory (see bin/gui-build) and points this at the mounted copy;
+# a host build falls back to the sibling path.
+set(HURUVERB_GLUE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../huruverb/glue")
+if(DEFINED ENV{HURUVERB_GLUE_DIR})
+  set(HURUVERB_GLUE_DIR "$ENV{HURUVERB_GLUE_DIR}")
+endif()
+
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 Test)
 
 add_library(hurusat_gui_core STATIC
@@ -18,10 +26,12 @@ add_library(hurusat_gui_core STATIC
   src/hurusat_models.c
   src/hurusat_presets.c
   src/hurusat_shared.c
+  ${HURUVERB_GLUE_DIR}/glue_shared.c
+  ${HURUVERB_GLUE_DIR}/glue_spectrum.c
   src/gui/satmodel.cpp src/gui/satmodel.h
   src/gui/satengine.cpp src/gui/satengine.h
   src/gui/theme.cpp src/gui/theme.h)
-target_include_directories(hurusat_gui_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/gui ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(hurusat_gui_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/gui ${CMAKE_CURRENT_SOURCE_DIR}/src ${HURUVERB_GLUE_DIR})
 target_link_libraries(hurusat_gui_core PUBLIC Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 m)
 target_compile_options(hurusat_gui_core PUBLIC -Wall -Wextra)
 target_compile_definitions(hurusat_gui_core PUBLIC HURUSAT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

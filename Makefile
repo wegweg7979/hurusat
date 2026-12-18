@@ -50,7 +50,8 @@ install: all
 	mkdir -p $(CONFDIR)
 	install -m 644 presets/*.sat $(CONFDIR)/
 
-install-gui: bin/gui-build
+install-gui:
+	bin/gui-build
 	install -d $(BINDIR) $(DATADIR)/applications $(ICONDIR)
 	install -m 755 build/hurusat-gui $(BINDIR)/hurusat-gui
 	install -m 644 pkgbuild/hurusat-gui.desktop $(DATADIR)/applications/hurusat-gui.desktop

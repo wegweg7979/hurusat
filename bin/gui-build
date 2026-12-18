@@ -12,7 +12,8 @@ if [ -z "${HURUSAT_GUI_IN_CONTAINER:-}" ] \
     exec podman run --rm --security-opt label=disable --userns=keep-id \
         -e HURUSAT_GUI_IN_CONTAINER=1 \
         -e HOME="$HOME" \
-        -v "$root:$root" -w "$root" \
+        -e HURUVERB_GLUE_DIR=/work/huruverb/glue \
+        -v "$root:$root" -v "$(dirname "$root"):/work:ro" -w "$root" \
         "$image" sh "$root/bin/gui-build"
 fi
 
