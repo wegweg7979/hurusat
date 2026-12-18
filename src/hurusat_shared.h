@@ -57,7 +57,7 @@ int hs_preset_save_file(const char *path, const HsPreset *p);
 /* Log-spaced spectrum engine (shared by the GUI analyser; no alloc at run). */
 typedef GlueSpec HsSpec;
 
-static inline void hs_spec_init(HsSpec *sp, int fs) { glue_spec_init(sp, fs); }
+static inline void hs_spec_init(HsSpec *sp, int fs) { glue_spec_init(sp, fs, GLUE_FFT_N, GLUE_BINS); }
 static inline void hs_spec_reset(HsSpec *sp) { glue_spec_reset(sp); }
 static inline int hs_spec_push(HsSpec *sp, const float *mono, int frames,
                               float *bins_db)
