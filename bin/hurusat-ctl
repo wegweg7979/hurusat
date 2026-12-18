@@ -115,15 +115,26 @@ set_default_sink() {
     done
 }
 
+# wpctl set-default wants the numeric sink ID, not a node name; resolve it.
+sink_id_of() {
+    pactl list short sinks 2>/dev/null | awk -v n="$1" '$2 == n {print $1; exit}'
+}
+
 restore_default() {
-    local n
+    local n id
     if [ "$DRYRUN" = 1 ]; then
         n=$(cat "$STATE_DIR/target" 2>/dev/null || printf '%s' "${HURUSAT_CTL_TARGET:-dryrun.sink}")
-    else
-        n=$(hw_sink_name)
+        session_cmd wpctl set-default "$n" >/dev/null && echo "default sink -> $n"
+        return 0
     fi
+    n=$(hw_sink_name)
     [ -n "$n" ] || return 0
-    session_cmd wpctl set-default "$n" >/dev/null && echo "default sink -> $n"
+    id=$(sink_id_of "$n")
+    if [ -n "$id" ]; then
+        wpctl set-default "$id" >/dev/null && echo "default sink -> $n (id $id)"
+    else
+        echo "warning: could not restore the default sink: '$n' is not in the graph" >&2
+    fi
 }
 
 cmd=${1:-status}; shift || true
