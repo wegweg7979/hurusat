@@ -9,6 +9,9 @@ make -j"$(nproc)" >/dev/null
 echo "== harness (crossover, latency, styles, levels, mix/tone/DC, alias, stability)"
 ./tools/sat_harness
 
+echo "== parameter smoothing / click test"
+./tools/hs_smooth_check
+
 echo "== presets parse and print-config"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 for p in presets/*.sat; do

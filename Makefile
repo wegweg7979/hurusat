@@ -10,7 +10,7 @@ CONFDIR   ?= $(HOME)/.config/hurusat/presets
 SRC  = src/hurusat_dsp.c src/hurusat_models.c src/hurusat_presets.c
 HDRS = src/hurusat_dsp.h
 
-all: hurusat hurusat.so tools/sat_harness tools/shared_lifecycle_check
+all: hurusat hurusat.so tools/sat_harness tools/shared_lifecycle_check tools/hs_smooth_check
 
 hurusat: src/hurusat_cli.c $(SRC) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ src/hurusat_cli.c $(SRC) $(LDLIBS)
@@ -22,6 +22,9 @@ hurusat.so: src/hurusat_ladspa.c $(SRC) src/hurusat_shared.c $(HDRS) \
 
 tools/sat_harness: tools/sat_harness.c $(SRC) $(HDRS)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/sat_harness.c $(SRC) $(LDLIBS)
+
+tools/hs_smooth_check: tools/hs_smooth_check.c $(SRC) $(HDRS)
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/hs_smooth_check.c $(SRC) $(LDLIBS)
 
 # Loads hurusat.so the way PipeWire does and proves the wrapper: output is
 # bit-identical to the standalone core, bypass is transparent, a live preset
@@ -51,7 +54,7 @@ install-gui: bin/gui-build
 
 clean:
 	rm -f hurusat hurusat.so tools/sat_harness tools/hs_host_check \
-	      tools/shared_lifecycle_check
+	      tools/shared_lifecycle_check tools/hs_smooth_check
 	rm -rf build
 
 DATADIR   ?= $(PREFIX)/share

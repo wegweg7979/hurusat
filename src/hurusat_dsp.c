@@ -237,6 +237,7 @@ int hs_init(HsState *s, int fs, int ch)
     HsPreset def;
     hs_preset_default(&def);
     hs_apply(s, &def);
+    s->rt_ready = 0; /* first hs_apply_rt after init applies instantly */
     return 0;
 }
 
@@ -253,6 +254,167 @@ double hs_os_latency(int os)
 }
 
 
+/* ---- parameter smoothing ---------------------------------------------- */
+#define HS_CTRL 64
+
+static void hs_design_filters(HsState *s, const HsPreset *p,
+                              HsBqC tone[HS_MAX_BANDS][4],
+                              HsBqC xlp[HS_MAX_SPLITS][2],
+                              HsBqC xhp[HS_MAX_SPLITS][2],
+                              HsBqC ap[HS_MAX_SPLITS][2],
+                              HsBqC fb[HS_MAX_BANDS])
+{
+    for (int sp = 0; sp < HS_MAX_SPLITS; ++sp) {
+        double fc = p->cross_hz[sp];
+        for (int c = 0; c < 2; ++c) {
+            /* LR4 = two identical 2nd-order Butterworth sections */
+            bq_lp(&xlp[sp][c], fc, 0.7071067811865476, s->fs);
+            bq_hp(&xhp[sp][c], fc, 0.7071067811865476, s->fs);
+            bq_lr_allpass(&ap[sp][c], fc, 0.7071067811865476, s->fs);
+        }
+    }
+    for (int b = 0; b < HS_MAX_BANDS; ++b) {
+        const HsBandParam *bp = &p->band[b];
+        bq_shelf(&tone[b][0], 100.0, 0.7071067811865476, bp->bass_db, s->fs, 0);
+        bq_bell (&tone[b][1], 900.0, 0.7, bp->mid_db, s->fs);
+        bq_shelf(&tone[b][2], 3500.0, 0.7071067811865476, bp->treble_db, s->fs, 1);
+        bq_bell (&tone[b][3], 5500.0, 1.0, bp->pres_db, s->fs);
+        bq_ring_bandpass(&fb[b], bp->fb_freq_hz, 1.0, s->fs);
+    }
+}
+
+static void hs_update_dyn(HsState *s, const HsPreset *p)
+{
+    for (int b = 0; b < HS_MAX_BANDS; ++b) {
+        const HsBandParam *bp = &p->band[b];
+        if (fabsf(bp->dyn) < 0.01f) {
+            s->dyn_dir[b] = 0;
+            s->dyn_ratio[b] = 1.0f;
+            s->dyn_range_db[b] = 0.0f;
+        } else if (bp->dyn > 0.0f) {
+            s->dyn_dir[b] = 1;
+            s->dyn_ratio[b] = 1.0f + 19.0f * bp->dyn;
+            s->dyn_range_db[b] = 60.0f;
+        } else {
+            s->dyn_dir[b] = -1;
+            s->dyn_ratio[b] = 1.0f + 9.0f * (-bp->dyn);
+            s->dyn_range_db[b] = 36.0f * (-bp->dyn);
+        }
+        s->dyn_thresh[b] = bp->dyn_thresh_db;
+        double fsd = (double)s->fs;
+        double ta = (double)bp->dyn_attack_ms * 0.001 * fsd;
+        double tr = (double)bp->dyn_release_ms * 0.001 * fsd;
+        s->dyn_att[b] = (float)exp(-1.0 / (ta > 0.25 ? ta : 0.25));
+        s->dyn_rel[b] = (float)exp(-1.0 / (tr > 0.25 ? tr : 0.25));
+    }
+}
+
+static void hs_blend_preset(HsPreset *d, const HsPreset *t, float a)
+{
+    if (a <= 0.0f) return;
+    if (a >= 1.0f) { *d = *t; return; }
+#define BL(f) d->f = d->f + (t->f - d->f) * a
+    BL(output_db);
+    for (int sp = 0; sp < HS_MAX_SPLITS; ++sp) BL(cross_hz[sp]);
+    for (int b = 0; b < HS_MAX_BANDS; ++b) {
+        BL(band[b].drive_db); BL(band[b].mix); BL(band[b].bass_db);
+        BL(band[b].mid_db); BL(band[b].treble_db); BL(band[b].pres_db);
+        BL(band[b].level_db); BL(band[b].feedback); BL(band[b].fb_freq_hz);
+        BL(band[b].dyn); BL(band[b].dyn_thresh_db);
+        BL(band[b].dyn_attack_ms); BL(band[b].dyn_release_ms);
+        d->band[b].style = t->band[b].style;
+    }
+    d->bands = t->bands;
+    d->oversample = t->oversample;
+    d->solo = t->solo;
+#undef BL
+}
+
+static int hs_preset_converged(const HsPreset *d, const HsPreset *t)
+{
+    if (d->bands != t->bands ||
+        d->oversample != t->oversample || d->solo != t->solo)
+        return 0;
+    if (fabsf(d->output_db - t->output_db) > 1e-4f)
+        return 0;
+    for (int sp = 0; sp < HS_MAX_SPLITS; ++sp)
+        if (fabsf(d->cross_hz[sp] - t->cross_hz[sp]) > 1e-3f) return 0;
+    for (int b = 0; b < HS_MAX_BANDS; ++b) {
+        if (d->band[b].style != t->band[b].style) return 0;
+        if (fabsf(d->band[b].drive_db - t->band[b].drive_db) > 1e-4f ||
+            fabsf(d->band[b].mix - t->band[b].mix) > 1e-4f ||
+            fabsf(d->band[b].bass_db - t->band[b].bass_db) > 1e-4f ||
+            fabsf(d->band[b].mid_db - t->band[b].mid_db) > 1e-4f ||
+            fabsf(d->band[b].treble_db - t->band[b].treble_db) > 1e-4f ||
+            fabsf(d->band[b].pres_db - t->band[b].pres_db) > 1e-4f ||
+            fabsf(d->band[b].level_db - t->band[b].level_db) > 1e-4f ||
+            fabsf(d->band[b].feedback - t->band[b].feedback) > 1e-4f ||
+            fabsf(d->band[b].fb_freq_hz - t->band[b].fb_freq_hz) > 1e-2f ||
+            fabsf(d->band[b].dyn - t->band[b].dyn) > 1e-4f ||
+            fabsf(d->band[b].dyn_thresh_db - t->band[b].dyn_thresh_db) > 1e-3f ||
+            fabsf(d->band[b].dyn_attack_ms - t->band[b].dyn_attack_ms) > 1e-2f ||
+            fabsf(d->band[b].dyn_release_ms - t->band[b].dyn_release_ms) > 1e-2f)
+            return 0;
+    }
+    return 1;
+}
+
+static void hs_slew_bq(HsBqC *d, const HsBqC *t, float a)
+{
+    d->b0 += (t->b0 - d->b0) * a;
+    d->b1 += (t->b1 - d->b1) * a;
+    d->b2 += (t->b2 - d->b2) * a;
+    d->a1 += (t->a1 - d->a1) * a;
+    d->a2 += (t->a2 - d->a2) * a;
+}
+
+static void hs_control_update(HsState *s)
+{
+    /* Style/bands/oversample/solo are topology: apply instantly. Everything
+     * else blends over ~10 ms and slews tone/crossover/feedback coefficients
+     * over ~5 ms. */
+    int topo = s->tgt.bands != s->cur.bands ||
+               s->tgt.oversample != s->cur.oversample ||
+               s->tgt.solo != s->cur.solo;
+    for (int b = 0; b < HS_MAX_BANDS; ++b)
+        if (s->tgt.band[b].style != s->cur.band[b].style) topo = 1;
+    if (topo) { hs_apply(s, &s->tgt); return; }
+
+    float a = (float)(1.0 - exp(-HS_CTRL / (0.010 * (double)s->fs)));
+    hs_blend_preset(&s->cur, &s->tgt, a);
+    hs_update_dyn(s, &s->cur);
+    hs_design_filters(s, &s->cur, s->tone_tgt, s->xlp_tgt, s->xhp_tgt,
+                     s->ap_tgt, s->fb_tgt);
+
+    float ac = (float)(1.0 - exp(-HS_CTRL / (0.005 * (double)s->fs)));
+    for (int b = 0; b < HS_MAX_BANDS; ++b) {
+        for (int t = 0; t < 4; ++t)
+            hs_slew_bq(&s->tone_c[b][t], &s->tone_tgt[b][t], ac);
+        hs_slew_bq(&s->fb_c[b], &s->fb_tgt[b], ac);
+    }
+    for (int sp = 0; sp < HS_MAX_SPLITS; ++sp)
+        for (int c = 0; c < 2; ++c) {
+            hs_slew_bq(&s->xlp_c[sp][c], &s->xlp_tgt[sp][c], ac);
+            hs_slew_bq(&s->xhp_c[sp][c], &s->xhp_tgt[sp][c], ac);
+            hs_slew_bq(&s->ap_c[sp][c], &s->ap_tgt[sp][c], ac);
+        }
+
+    if (hs_preset_converged(&s->cur, &s->tgt)) {
+        for (int b = 0; b < HS_MAX_BANDS; ++b) {
+            for (int t = 0; t < 4; ++t) s->tone_c[b][t] = s->tone_tgt[b][t];
+            s->fb_c[b] = s->fb_tgt[b];
+        }
+        for (int sp = 0; sp < HS_MAX_SPLITS; ++sp)
+            for (int c = 0; c < 2; ++c) {
+                s->xlp_c[sp][c] = s->xlp_tgt[sp][c];
+                s->xhp_c[sp][c] = s->xhp_tgt[sp][c];
+                s->ap_c[sp][c] = s->ap_tgt[sp][c];
+            }
+        s->cur = s->tgt;
+        s->rt_active = 0;
+    }
+}
+
 void hs_apply(HsState *s, const HsPreset *in)
 {
     HsPreset p = *in;
@@ -262,48 +424,20 @@ void hs_apply(HsState *s, const HsPreset *in)
     while ((1 << k) < p.oversample) k++;
     s->os_stages = k;
     s->dry_lat = hs_os_latency(1 << k);
+    hs_design_filters(s, &p, s->tone_c, s->xlp_c, s->xhp_c, s->ap_c, s->fb_c);
+    hs_update_dyn(s, &p);
+    s->tgt = p;
+    s->rt_ready = 1;
+    s->rt_active = 0;
+}
 
-    for (int sp = 0; sp < HS_MAX_SPLITS; ++sp) {
-        double fc = p.cross_hz[sp];
-        for (int c = 0; c < 2; ++c) {
-            /* LR4 = two identical 2nd-order Butterworth sections */
-            bq_lp(&s->xlp_c[sp][c], fc, 0.7071067811865476, s->fs);
-            bq_hp(&s->xhp_c[sp][c], fc, 0.7071067811865476, s->fs);
-            bq_lr_allpass(&s->ap_c[sp][c], fc, 0.7071067811865476, s->fs);
-        }
-    }
-    for (int b = 0; b < HS_MAX_BANDS; ++b) {
-        const HsBandParam *bp = &p.band[b];
-        bq_shelf(&s->tone_c[b][0], 100.0, 0.7071067811865476, bp->bass_db, s->fs, 0);
-        bq_bell (&s->tone_c[b][1], 900.0, 0.7, bp->mid_db, s->fs);
-        bq_shelf(&s->tone_c[b][2], 3500.0, 0.7071067811865476, bp->treble_db, s->fs, 1);
-        bq_bell (&s->tone_c[b][3], 5500.0, 1.0, bp->pres_db, s->fs);
-
-        /* feedback loop: bandpass at the ringing frequency, Q = 1, phase-shifted
-         * to compensate the one-sample loop delay so it rings at fb_freq_hz */
-        bq_ring_bandpass(&s->fb_c[b], bp->fb_freq_hz, 1.0, s->fs);
-
-        /* dynamics: signed knob -> direction/ratio/range + detector constants */
-        if (fabsf(bp->dyn) < 0.01f) {
-            s->dyn_dir[b] = 0;
-            s->dyn_ratio[b] = 1.0f;
-            s->dyn_range_db[b] = 0.0f;
-        } else if (bp->dyn > 0.0f) {
-            s->dyn_dir[b] = 1;
-            s->dyn_ratio[b] = 1.0f + 19.0f * bp->dyn;      /* up to 20:1 */
-            s->dyn_range_db[b] = 60.0f;
-        } else {
-            s->dyn_dir[b] = -1;
-            s->dyn_ratio[b] = 1.0f + 9.0f * (-bp->dyn);    /* up to 10:1 expander */
-            s->dyn_range_db[b] = 36.0f * (-bp->dyn);       /* max attenuation */
-        }
-        s->dyn_thresh[b] = bp->dyn_thresh_db;
-        double fsd = (double)s->fs;
-        double ta = (double)bp->dyn_attack_ms * 0.001 * fsd;
-        double tr = (double)bp->dyn_release_ms * 0.001 * fsd;
-        s->dyn_att[b] = (float)exp(-1.0 / (ta > 0.25 ? ta : 0.25));
-        s->dyn_rel[b] = (float)exp(-1.0 / (tr > 0.25 ? tr : 0.25));
-    }
+void hs_apply_rt(HsState *s, const HsPreset *in)
+{
+    HsPreset p = *in;
+    hs_preset_clamp(&p);
+    if (!s->rt_ready) { hs_apply(s, &p); return; } /* first apply: instant, like the CLI */
+    s->tgt = p;
+    s->rt_active = 1;
 }
 
 
@@ -377,7 +511,23 @@ static inline float dyn_gain(HsState *s, int b, float env)
     return powf(10.0f, gdb / 20.0f);
 }
 
+static void hs_process_chunk(HsState *s, float *buf, int frames);
+
 void hs_process(HsState *s, float *buf, int frames)
+{
+    /* Control-rate chunks so a pending preset change converges between
+     * host blocks; the DSP body itself is frame-based. */
+    int done = 0;
+    while (done < frames) {
+        int n = frames - done;
+        if (n > HS_CTRL) n = HS_CTRL;
+        if (s->rt_active) hs_control_update(s);
+        hs_process_chunk(s, buf + (size_t)done * s->ch, n);
+        done += n;
+    }
+}
+
+static void hs_process_chunk(HsState *s, float *buf, int frames)
 {
     const HsPreset *p = &s->cur;
     const int ch = s->ch;

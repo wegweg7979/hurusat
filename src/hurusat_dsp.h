@@ -111,6 +111,13 @@ typedef struct {
 typedef struct {
     int fs, ch;
     HsPreset cur;
+    HsPreset tgt;
+    int rt_ready, rt_active;
+    HsBqC tone_tgt[HS_MAX_BANDS][4];
+    HsBqC xlp_tgt[HS_MAX_SPLITS][2];
+    HsBqC xhp_tgt[HS_MAX_SPLITS][2];
+    HsBqC ap_tgt[HS_MAX_SPLITS][2];
+    HsBqC fb_tgt[HS_MAX_BANDS];
     int os_stages;
     double dry_lat;
     HsBqC tone_c[HS_MAX_BANDS][4];
@@ -139,6 +146,11 @@ typedef struct {
 
 int  hs_init(HsState *s, int fs, int ch);
 void hs_apply(HsState *s, const HsPreset *p);
+/* Same as hs_apply but smooths preset changes: topology (style/bands/oversample/
+ * solo/per-band style) applies instantly; other parameters blend over ~10 ms
+ * and tone/crossover/feedback coefficients slew over ~5 ms. The first call
+ * after init applies instantly, matching the CLI/harness. */
+void hs_apply_rt(HsState *s, const HsPreset *p);
 /* Process `frames` interleaved frames in place. */
 void hs_process(HsState *s, float *buf, int frames);
 

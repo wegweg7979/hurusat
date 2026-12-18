@@ -1,0 +1,200 @@
+/* hurusat parameter smoothing / click test (core, same approach as the
+ * huruverb smooth_check): instant vs blended/slewed preset steps. */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hurusat_dsp.h"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define FS 48000
+#define BLK 512
+#define N (FS * 3 / 2)
+#define STEP_BLOCK 32
+#define STEP_FRAME (STEP_BLOCK * BLK)
+#define WINDOW 2048
+#define TAIL (FS / 5)
+
+static void base_preset(HsPreset *p, HsStyle style)
+{
+    hs_preset_default(p);
+    p->bands = 2;
+    p->oversample = 1;
+    p->output_db = 0.0f;
+    p->solo = -1;
+    p->cross_hz[0] = 800.0f;
+    for (int b = 0; b < HS_MAX_BANDS; ++b) {
+        HsBandParam *bp = &p->band[b];
+        bp->style = style;
+        bp->drive_db = 0.0f;
+        bp->mix = 1.0f;
+        bp->bass_db = 0.0f;
+        bp->mid_db = 0.0f;
+        bp->treble_db = 0.0f;
+        bp->pres_db = 0.0f;
+        bp->level_db = 0.0f;
+        bp->feedback = 0.0f;
+        bp->fb_freq_hz = 1200.0f;
+        bp->dyn = 0.0f;
+        bp->dyn_thresh_db = -24.0f;
+        bp->dyn_attack_ms = 5.0f;
+        bp->dyn_release_ms = 120.0f;
+    }
+}
+
+static void fill_tone(float *buf, int n)
+{
+    for (int i = 0; i < n; ++i) {
+        double v = 0.10 * sin(2.0 * M_PI * 100.0 * i / FS);
+        buf[2 * i] = (float)v;
+        buf[2 * i + 1] = (float)v;
+    }
+}
+
+static void run_case(const HsPreset *init, const HsPreset *step, int smoothed,
+                     float *out)
+{
+    HsState *st = malloc(sizeof(HsState));
+    if (!st) { perror("malloc"); exit(2); }
+    hs_init(st, FS, 2);
+    if (smoothed) hs_apply_rt(st, init);
+    else hs_apply(st, init);
+
+    int pos = 0;
+    while (pos < N) {
+        int b = N - pos;
+        if (b > BLK) b = BLK;
+        if (pos == STEP_FRAME) {
+            if (smoothed) hs_apply_rt(st, step);
+            else hs_apply(st, step);
+        }
+        hs_process(st, out + (size_t)pos * 2, b);
+        pos += b;
+    }
+    free(st);
+}
+
+static double max_adj(const float *buf, int start, int len)
+{
+    double m = 0.0;
+    for (int i = start; i < start + len; ++i) {
+        double d = fabs((double)buf[2 * i] - (double)buf[2 * i - 1]);
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+static double rms(const float *buf, int start, int len)
+{
+    double s = 0.0;
+    for (int i = 0; i < len; ++i) {
+        double v = buf[2 * (start + i)];
+        s += v * v;
+    }
+    return 10.0 * log10(s / len + 1e-30);
+}
+
+static int finite_buf(const float *buf, int n)
+{
+    for (int i = 0; i < n; ++i)
+        if (!isfinite(buf[i])) return 0;
+    return 1;
+}
+
+static int check_case(const char *name, const HsPreset *init, const HsPreset *step,
+                      int ratio_check, double tol_db)
+{
+    float *inst = malloc(sizeof(float) * 2 * N);
+    float *sm = malloc(sizeof(float) * 2 * N);
+    if (!inst || !sm) { perror("malloc"); exit(2); }
+    fill_tone(inst, N);
+    memcpy(sm, inst, sizeof(float) * 2 * N);
+
+    run_case(init, step, 0, inst);
+    run_case(init, step, 1, sm);
+
+    int pre_bad = 0;
+    double pre_max = 0.0;
+    for (int i = 0; i < STEP_FRAME * 2; ++i) {
+        double d = fabs((double)inst[i] - (double)sm[i]);
+        if (d > pre_max) pre_max = d;
+        if (inst[i] != sm[i]) pre_bad = 1;
+    }
+
+    double imax = max_adj(inst, STEP_FRAME, WINDOW);
+    double smax = max_adj(sm, STEP_FRAME, WINDOW);
+    double irms = rms(inst, N - TAIL, TAIL);
+    double smrms = rms(sm, N - TAIL, TAIL);
+    double dr = 20.0 * log10((smrms + 1e-30) / (irms + 1e-30));
+    int ratio_ok = !ratio_check || (imax > 1e-6 && smax < 0.5 * imax);
+    int ok = !pre_bad && finite_buf(inst, 2 * N) && finite_buf(sm, 2 * N) &&
+             ratio_ok && fabs(dr) < tol_db;
+
+    printf("%-34s instant_max_adj=%8.4f smoothed_max_adj=%8.4f ratio=%5.2f  "
+           "final_dB=%+7.2f smoothed_final=%+7.2f  pre_diff=%g  %s\n",
+           name, imax, smax, imax > 0 ? smax / imax : 0.0,
+           irms, smrms, pre_max, ok ? "PASS" : "FAIL");
+    if (pre_bad) printf("  !! pre-step outputs differ (max %g)\n", pre_max);
+    if (ratio_check && imax <= 1e-6) printf("  !! step produced no measurable change\n");
+    if (ratio_check && !(smax < 0.5 * imax)) printf("  !! smoothing did not reduce the step enough\n");
+    if (fabs(dr) >= tol_db) printf("  !! final levels differ by %.2f dB\n", dr);
+    free(inst);
+    free(sm);
+    return ok;
+}
+
+int main(void)
+{
+    int fails = 0;
+
+    /* 1. feedback loop engagement: convergence/finiteness (the loop
+     * build-up is gradual; the strong click cases are drive/output/mix) */
+    HsPreset a0, a1;
+    base_preset(&a0, HS_TUBE_CLEAN);
+    a1 = a0;
+    a0.band[0].feedback = 0.0f;
+    a1.band[0].feedback = 0.5f;
+    a0.band[0].fb_freq_hz = 100.0f;
+    a1.band[0].fb_freq_hz = 100.0f;
+    fails += !check_case("feedback 0 -> 0.5", &a0, &a1, 0, 0.5);
+
+    HsPreset b0, b1;
+    base_preset(&b0, HS_TUBE_CLEAN);
+    b1 = b0;
+    b0.band[0].bass_db = -12.0f;
+    b1.band[0].bass_db = 12.0f;
+    fails += !check_case("bass shelf -12 -> +12 dB", &b0, &b1, 0, 0.5);
+
+    /* 2. waveshaper drive step (style stays the same) */
+    HsPreset d0, d1;
+    base_preset(&d0, HS_TUBE_JUICY);
+    d1 = d0;
+    d0.band[0].drive_db = 0.0f;
+    d1.band[0].drive_db = 12.0f;
+    fails += !check_case("drive 0 -> +12 dB", &d0, &d1, 1, 0.5);
+
+    /* 3. output gain step */
+    HsPreset g0, g1;
+    base_preset(&g0, HS_TUBE_CLEAN);
+    g1 = g0;
+    g0.output_db = 0.0f;
+    g1.output_db = -12.0f;
+    fails += !check_case("output 0 -> -12 dB", &g0, &g1, 1, 0.5);
+
+    /* 4. per-band mix crossfade: convergence/finiteness (window is
+     * wet/dry dominated, so no absolute max-delta requirement) */
+    HsPreset m0, m1;
+    base_preset(&m0, HS_TUBE_CLEAN);
+    m1 = m0;
+    m0.band[0].mix = 1.0f;
+    m1.band[0].mix = 0.5f;
+    fails += !check_case("band 0 mix 1.0 -> 0.5", &m0, &m1, 0, 0.5);
+
+    printf("\n%s (%d failure%s)\n", fails ? "HS SMOOTH CHECK FAILED" : "all hurusat smoothing checks passed",
+           fails, fails == 1 ? "" : "s");
+    return fails ? 1 : 0;
+}
