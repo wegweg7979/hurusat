@@ -56,6 +56,12 @@ install-gui: bin/gui-build
 	install -m 644 pkgbuild/hurusat-gui.desktop $(DATADIR)/applications/hurusat-gui.desktop
 	install -m 644 pkgbuild/hurusat-gui.svg $(ICONDIR)/hurusat-gui.svg
 
+check: all tools/hs_host_check
+	./tools/sat_harness
+	./tools/hs_smooth_check
+	./tools/shared_lifecycle_check
+	./tools/hs_host_check
+
 clean:
 	rm -f hurusat hurusat.so tools/sat_harness tools/hs_host_check \
 	      tools/shared_lifecycle_check tools/hs_smooth_check
