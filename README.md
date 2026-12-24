@@ -88,7 +88,7 @@ Everything else rides the shared mmap file the window already uses:
   audio the chain actually processed. When no audio flows the last published
   meter stays stale (the same caveat as the standalone engine).
 
-`hurusat-ctl on|off|use|unuse|retarget|status`: `on` writes
+`hurusat-ctl on|off|use|unuse|retarget|bypass|latency|sources|sinks|input|output|status`: `on` writes
 `~/.config/pipewire/pipewire.conf.d/90-hurusat-sink.conf` from
 `hurusat --emit-conf`, restarts `pipewire`/`pipewire-pulse`/`wireplumber`
 (reset-failed first + 2.1 s cadence floor, then verifies all three are active),
@@ -96,11 +96,24 @@ and routes the default sink through the `hurusat.sink` node; `off` removes the
 config and restores the hardware sink. `HURUSAT_CTL_DRYRUN=1` tests the script
 without touching the session. Plugin goes to `~/.local/lib/ladspa/hurusat.so`.
 
+`bypass` routes audio straight to hardware with no restart (`use` routes
+back); `latency 256`/`latency auto` pins/releases the graph quantum live.
+The emitted chain requests `node.latency = "256/48000"` (~5.3 ms;
+`$HURUSAT_LATENCY` frames, `0` disables). `sources|sinks` list selectable
+devices; `input NAME` taps that Pulse source (mic or sink monitor) through
+the saturator to the output sink instead of presenting `hurusat.sink`
+(`input system` restores it; the default sink is then left alone), and
+`output NAME` selects the playback sink. Input/output changes restart
+PipeWire to apply; in source mode bypass mutes the processed output.
+
 When the chain is enabled, `hurusat-gui` is its editor: the preset edits apply
 live and the spectrum is the chain's. The footer has a **chain: on/off** button
 that runs `hurusat-ctl on|off` (async, status line reports the switch; PipeWire
 restarts so audio drops ~2 s) and polls `hurusat-ctl status` every 3 s so it
-follows changes made from a terminal. While the chain is on, Play is refused:
+follows changes made from a terminal. Next to it, a **bypass: on/off** button
+while the chain is on (`hurusat-ctl bypass|use`, no restart), and footer
+**in:/out:** pickers (from `hurusat-ctl sources|sinks`) for the input source
+and output sink (applying one restarts the chain). While the chain is on, Play is refused:
 the standalone preview engine (its own ffmpeg → paplay sink) would otherwise be
 processed a second time by the chain.
 

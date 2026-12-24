@@ -144,13 +144,62 @@ ApplicationWindow {
         // ---------------- footer ----------------
         Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: 34
+            Layout.preferredHeight: 66
             color: theme.darkerBackground
-            RowLayout {
+            ColumnLayout {
                 anchors.fill: parent
-                anchors.leftMargin: 12
-                anchors.rightMargin: 12
-                spacing: 12
+                spacing: 0
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 32
+                    Layout.leftMargin: 12
+                    Layout.rightMargin: 12
+                    spacing: 8
+                    Text { text: "in"; font.family: theme.fontFamily; font.pixelSize: 11; color: theme.muted }
+                    ComboBox {
+                        id: inputPicker
+                        objectName: "inputPicker"
+                        Layout.preferredWidth: 250
+                        model: sat.inputLabels
+                        currentIndex: Math.max(0, sat.inputLabels.indexOf(sat.input))
+                        onActivated: sat.setInputIndex(currentIndex)
+                        font.family: theme.fontFamily; font.pixelSize: 12
+                        background: Rectangle { color: theme.lighterBackground; radius: 3; border.color: theme.muted }
+                        contentItem: Text { leftPadding: 8; verticalAlignment: Text.AlignVCenter; text: inputPicker.displayText; font.family: theme.fontFamily; font.pixelSize: 12; color: theme.brightForeground; elide: Text.ElideRight }
+                        popup: Popup { y: inputPicker.height; width: inputPicker.width; padding: 1
+                            background: Rectangle { color: theme.darkBackground; border.color: theme.muted }
+                            contentItem: ListView { implicitHeight: Math.min(360, contentHeight); clip: true; model: inputPicker.delegateModel; currentIndex: inputPicker.highlightedIndex; ScrollIndicator.vertical: ScrollIndicator {} } }
+                    }
+                    Text { text: "out"; font.family: theme.fontFamily; font.pixelSize: 11; color: theme.muted }
+                    ComboBox {
+                        id: outputPicker
+                        objectName: "outputPicker"
+                        Layout.preferredWidth: 250
+                        model: sat.outputLabels
+                        currentIndex: Math.max(0, sat.outputLabels.indexOf(sat.output))
+                        onActivated: sat.setOutputIndex(currentIndex)
+                        font.family: theme.fontFamily; font.pixelSize: 12
+                        background: Rectangle { color: theme.lighterBackground; radius: 3; border.color: theme.muted }
+                        contentItem: Text { leftPadding: 8; verticalAlignment: Text.AlignVCenter; text: outputPicker.displayText; font.family: theme.fontFamily; font.pixelSize: 12; color: theme.brightForeground; elide: Text.ElideRight }
+                        popup: Popup { y: outputPicker.height; width: outputPicker.width; padding: 1
+                            background: Rectangle { color: theme.darkBackground; border.color: theme.muted }
+                            contentItem: ListView { implicitHeight: Math.min(360, contentHeight); clip: true; model: outputPicker.delegateModel; currentIndex: outputPicker.highlightedIndex; ScrollIndicator.vertical: ScrollIndicator {} } }
+                    }
+                    Rectangle {
+                        objectName: "devicesRefresh"
+                        width: 74; height: 24; radius: 3
+                        color: theme.lighterBackground
+                        Text { anchors.centerIn: parent; text: "refresh"; font.family: theme.fontFamily; font.pixelSize: 11; color: theme.foreground }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: sat.refreshDevices() }
+                    }
+                    Item { Layout.fillWidth: true }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 34
+                    Layout.leftMargin: 12
+                    Layout.rightMargin: 12
+                    spacing: 12
 
                 Rectangle {
                     id: chainButton
@@ -165,6 +214,21 @@ ApplicationWindow {
                     MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                         onClicked: sat.toggleChain() }
                 }
+                Rectangle {
+                    id: bypassButton
+                    objectName: "bypassButton"
+                    visible: sat.chainOn
+                    width: 104; height: 24; radius: 3
+                    color: sat.chainBypassed ? theme.yellow : theme.lighterBackground
+                    opacity: sat.chainBusy ? 0.6 : 1
+                    Text { anchors.centerIn: parent
+                           text: "bypass: " + (sat.chainBypassed ? "on" : "off")
+                           font.family: theme.fontFamily; font.pixelSize: 11
+                           color: sat.chainBypassed ? theme.darkBackground : theme.foreground }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        onClicked: sat.toggleChainBypass() }
+                }
+
                 Rectangle {
                     id: playButton
                     objectName: "playButton"
@@ -203,6 +267,7 @@ ApplicationWindow {
                     elide: Text.ElideRight
                     font.family: theme.fontFamily; font.pixelSize: 11; color: theme.muted
                     Layout.maximumWidth: 520
+                }
                 }
             }
         }

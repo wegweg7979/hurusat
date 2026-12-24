@@ -46,6 +46,11 @@ class SatModel : public QObject
     Q_PROPERTY(QString status READ status WRITE setStatus NOTIFY statusChanged)
     Q_PROPERTY(bool chainOn READ chainOn NOTIFY chainChanged)
     Q_PROPERTY(bool chainBusy READ chainBusy NOTIFY chainChanged)
+    Q_PROPERTY(bool chainBypassed READ chainBypassed NOTIFY chainChanged)
+    Q_PROPERTY(QStringList inputLabels READ inputLabels NOTIFY devicesChanged)
+    Q_PROPERTY(QStringList outputLabels READ outputLabels NOTIFY devicesChanged)
+    Q_PROPERTY(QString input READ input NOTIFY devicesChanged)
+    Q_PROPERTY(QString output READ output NOTIFY devicesChanged)
 
 public:
     explicit SatModel(QObject *parent = nullptr);
@@ -70,6 +75,20 @@ public:
     bool engineRunning() const { return m_running; }
     bool chainOn() const { return m_chainOn; }
     bool chainBusy() const { return m_chainBusy; }
+    bool chainBypassed() const { return m_chainBypassed; }
+    QStringList inputLabels() const { return m_inputLabels; }
+    QStringList outputLabels() const { return m_outputLabels; }
+    QString input() const
+    {
+        const int i = m_inputRaws.indexOf(m_inputRaw);
+        return i >= 0 ? m_inputLabels.value(i) : m_inputRaw;
+    }
+    QString output() const
+    {
+        const int i = m_outputRaws.indexOf(m_outputRaw);
+        if (i >= 0) return m_outputLabels.value(i);
+        return m_outputRaw.isEmpty() ? QStringLiteral("(unset)") : m_outputRaw;
+    }
     QString sourceLabel() const;
     QString sourceFile() const;
     double levelIn() const { return m_levelIn; }
@@ -105,6 +124,10 @@ public:
     Q_INVOKABLE void stop();
     Q_INVOKABLE void togglePlay();
     Q_INVOKABLE void toggleChain();
+    Q_INVOKABLE void toggleChainBypass();
+    Q_INVOKABLE void setInputIndex(int index);
+    Q_INVOKABLE void setOutputIndex(int index);
+    Q_INVOKABLE void refreshDevices();
     Q_INVOKABLE void setSourceFile(const QString &path);
     Q_INVOKABLE void demoSeed();
     Q_INVOKABLE QString descriptor(int style) const;
@@ -120,11 +143,15 @@ signals:
     void spectrumChanged();
     void statusChanged();
     void chainChanged();
+    void devicesChanged();
     void requestShot();
 
 private slots:
     void poll();
     void refreshChain();
+    void runCtlAction(const QString &action, const QStringList &args, const QString &busyText);
+    void startDeviceFetch(bool sources);
+    void parseDevices(bool sources, const QString &out);
 
 private:
     void commit(bool history = true);
@@ -160,4 +187,13 @@ private:
     QTimer m_chainPoll;
     bool m_chainOn = false;
     bool m_chainBusy = false;
+    bool m_chainBypassed = false;
+    QStringList m_inputRaws{QStringLiteral("system")};
+    QStringList m_inputLabels{QStringLiteral("System audio (hurusat.sink)")};
+    QStringList m_outputRaws;
+    QStringList m_outputLabels;
+    QString m_inputRaw = QStringLiteral("system");
+    QString m_outputRaw;
+    QProcess *m_devProc = nullptr;
+    int m_devStage = 0;
 };

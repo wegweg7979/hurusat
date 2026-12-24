@@ -81,10 +81,20 @@ SatModel::SatModel(QObject *parent) : QObject(parent)
     connect(&m_chainPoll, &QTimer::timeout, this, &SatModel::refreshChain);
     m_chainPoll.start();
     QTimer::singleShot(0, this, &SatModel::refreshChain);
+    refreshDevices();
 }
 
 SatModel::~SatModel()
 {
+    for (QProcess **slot : { &m_ctlProc, &m_devProc }) {
+        QProcess *proc = *slot;
+        if (!proc) continue;
+        *slot = nullptr;
+        proc->disconnect(this);
+        proc->kill();
+        proc->waitForFinished(500);
+        delete proc;
+    }
     if (m_engine) m_engine->stopEngine();
     if (m_sh) hs_shared_close(m_sh);
 }
@@ -497,15 +507,30 @@ void SatModel::refreshChain()
     connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
             this, [this, p](int, QProcess::ExitStatus) {
         bool on = false;
+        bool byp = false;
+        QString inp;
+        QString tgt;
         const QString out = QString::fromLocal8Bit(p->readAllStandardOutput());
         for (const QString &line : out.split(QLatin1Char('\n'))) {
             if (line.startsWith(QLatin1String("conf:")) &&
                 !line.contains(QLatin1String("(none)")))
                 on = true;
+            if (line.startsWith(QLatin1String("bypassed:")))
+                byp = line.contains(QLatin1String("yes"));
+            if (line.startsWith(QLatin1String("input:")))
+                inp = line.mid(6).trimmed();
+            if (line.startsWith(QLatin1String("target:")))
+                tgt = line.mid(7).trimmed();
         }
         if (m_ctlProc != p) { p->deleteLater(); return; } /* superseded by a toggle */
         m_ctlProc = nullptr;
         if (m_chainOn != on) { m_chainOn = on; emit chainChanged(); }
+        if (m_chainBypassed != byp) { m_chainBypassed = byp; emit chainChanged(); }
+        bool devChanged = false;
+        if (!inp.isEmpty() && inp != QStringLiteral("(unset)") && m_inputRaw != inp) { m_inputRaw = inp; devChanged = true; }
+        if (m_outputRaw != tgt) { m_outputRaw = tgt; devChanged = true; }
+        if (devChanged) emit devicesChanged();
+
         p->deleteLater();
     });
     p->start(QStringLiteral("hurusat-ctl"), QStringList{QStringLiteral("status")});
@@ -549,6 +574,148 @@ void SatModel::toggleChain()
         QTimer::singleShot(1200, this, &SatModel::refreshChain);
     });
     p->start(QStringLiteral("hurusat-ctl"), QStringList{action});
+}
+
+
+// Generic ctl action (bypass/use/input/output): same async pattern and
+// status reporting as toggleChain, with the action's arguments appended.
+void SatModel::runCtlAction(const QString &action, const QStringList &args, const QString &busyText)
+{
+    if (m_chainBusy) return;
+    const QString prog = QStringLiteral("hurusat-ctl");
+    m_chainBusy = true;
+    emit chainChanged();
+    setStatus(busyText);
+    QProcess *p = new QProcess(this);
+    m_ctlProc = p;
+    connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError) {
+        if (m_ctlProc == p) m_ctlProc = nullptr;
+        m_chainBusy = false;
+        emit chainChanged();
+        setStatus(QStringLiteral("%1 is not available (install it with 'make install')").arg(p->program()));
+        p->deleteLater();
+    });
+    connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this, p, action](int rc, QProcess::ExitStatus) {
+        const QString out = QString::fromLocal8Bit(p->readAllStandardOutput());
+        const QString err = QString::fromLocal8Bit(p->readAllStandardError()).trimmed();
+        const QStringList lines = out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        const QString last = lines.isEmpty() ? QString() : lines.last().trimmed();
+        if (m_ctlProc != p) { p->deleteLater(); return; }
+        m_ctlProc = nullptr;
+        m_chainBusy = false;
+        if (rc == 0 && action == QLatin1String("bypass")) m_chainBypassed = true;
+        else if (rc == 0 && action == QLatin1String("use")) m_chainBypassed = false;
+        emit chainChanged();
+        if (rc != 0)
+            setStatus(err.isEmpty() ? QStringLiteral("%1 %2 failed (rc %3)").arg(p->program(), action).arg(rc)
+                                    : err);
+        else
+            setStatus(last.isEmpty() ? QStringLiteral("chain %1").arg(action) : last);
+        p->deleteLater();
+        QTimer::singleShot(1200, this, &SatModel::refreshChain);
+    });
+    p->start(prog, QStringList{action} + args);
+}
+
+// True chain bypass (routing/mute, never a restart). Distinct from any
+// DSP-level bypass the plugin itself may have.
+void SatModel::toggleChainBypass()
+{
+    if (m_chainBusy || !m_chainOn) return;
+    if (m_chainBypassed)
+        runCtlAction(QStringLiteral("use"), {},
+                     QStringLiteral("routing audio back through the chain…"));
+    else
+        runCtlAction(QStringLiteral("bypass"), {},
+                     QStringLiteral("bypassing the chain — audio goes straight to hardware, no restart…"));
+}
+
+// Input/output selection (like huruamp's pickers). Selections are applied
+// optimistically; the status poll corrects them if the ctl command failed.
+// Applying one restarts PipeWire — the busy text says so.
+void SatModel::setInputIndex(int index)
+{
+    if (m_chainBusy || m_ctlProc) return;
+    if (index < 0 || index >= m_inputRaws.size()) return;
+    const QString raw = m_inputRaws.value(index);
+    if (raw == m_inputRaw) return;
+    m_inputRaw = raw;
+    emit devicesChanged();
+    runCtlAction(QStringLiteral("input"), QStringList{raw},
+                 QStringLiteral("switching chain input — PipeWire restarts, audio drops ~2 s…"));
+}
+
+void SatModel::setOutputIndex(int index)
+{
+    if (m_chainBusy || m_ctlProc) return;
+    if (index < 0 || index >= m_outputRaws.size()) return;
+    const QString raw = m_outputRaws.value(index);
+    if (raw == m_outputRaw) return;
+    m_outputRaw = raw;
+    emit devicesChanged();
+    runCtlAction(QStringLiteral("output"), QStringList{raw},
+                 QStringLiteral("switching chain output — PipeWire restarts, audio drops ~2 s…"));
+}
+
+void SatModel::refreshDevices()
+{
+    if (m_devProc) return;
+    startDeviceFetch(true);
+}
+
+void SatModel::startDeviceFetch(bool sources)
+{
+    m_devStage = sources ? 1 : 2;
+    const QString prog = QStringLiteral("hurusat-ctl");
+    QProcess *p = new QProcess(this);
+    m_devProc = p;
+    connect(p, &QProcess::errorOccurred, this, [this, p, sources](QProcess::ProcessError) {
+        if (m_devProc == p) m_devProc = nullptr;
+        p->deleteLater();
+        if (sources) startDeviceFetch(false);
+        else m_devStage = 0;
+    });
+    connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this, p, sources](int rc, QProcess::ExitStatus) {
+        if (m_devProc != p) { p->deleteLater(); return; }
+        m_devProc = nullptr;
+        if (rc == 0)
+            parseDevices(sources, QString::fromLocal8Bit(p->readAllStandardOutput()));
+        p->deleteLater();
+        if (sources) startDeviceFetch(false);
+        else m_devStage = 0;
+    });
+    p->start(prog, QStringList{sources ? QStringLiteral("sources") : QStringLiteral("sinks")});
+}
+
+// The ctl's sources/sinks output is "name<TAB>description" per line.
+void SatModel::parseDevices(bool sources, const QString &out)
+{
+    QStringList raws;
+    QStringList labels;
+    if (sources) {
+        raws << QStringLiteral("system");
+        labels << QStringLiteral("System audio (hurusat.sink)");
+    }
+    const QStringList lines = out.split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        const QStringList parts = line.split(QLatin1Char('\t'));
+        if (parts.isEmpty()) continue;
+        const QString name = parts.value(0).trimmed();
+        if (name.isEmpty()) continue;
+        const QString desc = parts.value(1).trimmed();
+        raws << name;
+        labels << (desc.isEmpty() ? name : desc);
+    }
+    if (sources) {
+        m_inputRaws = raws;
+        m_inputLabels = labels;
+    } else {
+        m_outputRaws = raws;
+        m_outputLabels = labels;
+    }
+    emit devicesChanged();
 }
 
 void SatModel::poll()

@@ -71,6 +71,14 @@ void QmlWiringTests::clickSelectsBand()
     QVERIFY2(canvas, "satCanvas not found");
     QVERIFY2(findByName(window->contentItem(), QStringLiteral("chainButton")),
            "chainButton not found");
+    QVERIFY2(findByName(window->contentItem(), QStringLiteral("bypassButton")),
+           "bypassButton not found");
+    QVERIFY2(findByName(window->contentItem(), QStringLiteral("inputPicker")),
+           "inputPicker not found");
+    QVERIFY2(findByName(window->contentItem(), QStringLiteral("outputPicker")),
+           "outputPicker not found");
+    QVERIFY2(findByName(window->contentItem(), QStringLiteral("devicesRefresh")),
+           "devicesRefresh not found");
     const QPointF origin = canvas->mapToScene(QPointF(0, 0));
     const double w = canvas->width(), h = canvas->height();
 

@@ -274,9 +274,15 @@ void GuiTests::chainToggleDryRun()
     s.write("#!/bin/sh\n"
             "conf=\"$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hurusat-sink.conf\"\n"
             "case \"$1\" in\n"
-            "  status) if [ -f \"$conf\" ]; then echo \"conf:     $conf\"; else echo \"conf:     (none)\"; fi ;;\n"
-            "  on) mkdir -p \"$(dirname \"$conf\")\"; echo x > \"$conf\"; echo \"hurusat chain enabled\" ;;\n"
-            "  off) rm -f \"$conf\"; echo \"removed hurusat config\" ;;\n"
+            "  status) byp=no; [ -f \"$(dirname \"$conf\")/bypassed.marker\" ] && byp=yes; inp=system; [ -f \"$(dirname \"$conf\")/input.marker\" ] && inp=$(cat \"$(dirname \"$conf\")/input.marker\"); if [ -f \"$conf\" ]; then echo \"conf:     $conf\"; else echo \"conf:     (none)\"; fi; echo \"target:   dryrun.sink\"; echo \"input:    $inp\"; echo \"bypassed: $byp\" ;;\n"
+            "  on) mkdir -p \"$(dirname \"$conf\")\"; rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo x > \"$conf\"; echo \"hurusat chain enabled\" ;;\n"
+            "  off) rm -f \"$conf\" \"$(dirname \"$conf\")/bypassed.marker\"; echo \"removed hurusat config\" ;;\n"
+            "  bypass) mkdir -p \"$(dirname \"$conf\")\"; touch \"$(dirname \"$conf\")/bypassed.marker\"; echo \"bypassed: all streams go straight to hardware\" ;;\n"
+            "  use) rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo \"default sink -> hurusat\" ;;\n"
+            "  sources) printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n' ;;\n"
+            "  sinks) printf 'dryrun.sink\\tDry-run Sink\\n' ;;\n"
+            "  input) mkdir -p \"$(dirname \"$conf\")\"; printf '%s' \"$2\" > \"$(dirname \"$conf\")/input.marker\"; echo \"input -> $2 (chain restarting)\" ;;\n"
+            "  output) echo \"output -> $2 (chain restarting)\" ;;\n"
             "esac\n");
     s.close();
     s.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
@@ -292,6 +298,23 @@ void GuiTests::chainToggleDryRun()
     sat.play();
     QVERIFY(!sat.playing());
     QVERIFY(sat.status().contains(QStringLiteral("chain is on")));
+
+    // true chain bypass toggle (routing only, no restart path)
+    sat.toggleChainBypass();
+    QTRY_VERIFY_WITH_TIMEOUT(sat.chainBypassed() && sat.chainOn() && !sat.chainBusy(), 3000);
+    QVERIFY(sat.status().contains(QStringLiteral("bypassed: all streams")));
+    sat.toggleChainBypass();
+    QTRY_VERIFY_WITH_TIMEOUT(!sat.chainBypassed() && !sat.chainBusy(), 3000);
+
+    // device pickers: lists via `hurusat-ctl sources|sinks`, selection via input
+    QTRY_VERIFY_WITH_TIMEOUT(sat.inputLabels().size() >= 2 && sat.outputLabels().size() >= 1, 3000);
+    QCOMPARE(sat.input(), QStringLiteral("System audio (hurusat.sink)"));
+    sat.setInputIndex(1);
+    QCOMPARE(sat.input(), QStringLiteral("Built-in Microphone"));
+    QTRY_VERIFY_WITH_TIMEOUT(!sat.chainBusy(), 3000);
+    QVERIFY(sat.status().contains(QStringLiteral("input -> alsa_input.pci.hw-mic")));
+    sat.setInputIndex(0);
+    QTRY_VERIFY_WITH_TIMEOUT(!sat.chainBusy(), 3000);
 
     sat.toggleChain();
     QTRY_VERIFY_WITH_TIMEOUT(!sat.chainOn() && !sat.chainBusy(), 3000);
