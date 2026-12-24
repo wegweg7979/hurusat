@@ -161,7 +161,17 @@ ApplicationWindow {
                         objectName: "inputPicker"
                         Layout.preferredWidth: 250
                         model: sat.inputLabels
-                        currentIndex: Math.max(0, sat.inputLabels.indexOf(sat.input))
+                        // The widget writes currentIndex itself on activation,
+                        // which kills a plain `currentIndex:` binding — then a
+                        // failed switch (or a change made from the CLI) could
+                        // never be reflected back. A Binding object survives
+                        // that write, so the picker keeps tracking the model.
+                        Binding {
+                            target: inputPicker
+                            property: "currentIndex"
+                            value: sat.inputIndex
+                            restoreMode: Binding.RestoreNone
+                        }
                         onActivated: sat.setInputIndex(currentIndex)
                         font.family: theme.fontFamily; font.pixelSize: 12
                         background: Rectangle { color: theme.lighterBackground; radius: 3; border.color: theme.muted }
@@ -176,7 +186,12 @@ ApplicationWindow {
                         objectName: "outputPicker"
                         Layout.preferredWidth: 250
                         model: sat.outputLabels
-                        currentIndex: Math.max(0, sat.outputLabels.indexOf(sat.output))
+                        Binding {
+                            target: outputPicker
+                            property: "currentIndex"
+                            value: sat.outputIndex
+                            restoreMode: Binding.RestoreNone
+                        }
                         onActivated: sat.setOutputIndex(currentIndex)
                         font.family: theme.fontFamily; font.pixelSize: 12
                         background: Rectangle { color: theme.lighterBackground; radius: 3; border.color: theme.muted }

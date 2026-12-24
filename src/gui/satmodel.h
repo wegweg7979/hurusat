@@ -51,6 +51,9 @@ class SatModel : public QObject
     Q_PROPERTY(QStringList outputLabels READ outputLabels NOTIFY devicesChanged)
     Q_PROPERTY(QString input READ input NOTIFY devicesChanged)
     Q_PROPERTY(QString output READ output NOTIFY devicesChanged)
+    Q_PROPERTY(QString inputRaw READ inputRaw NOTIFY devicesChanged)
+    Q_PROPERTY(int inputIndex READ inputIndex NOTIFY devicesChanged)
+    Q_PROPERTY(int outputIndex READ outputIndex NOTIFY devicesChanged)
 
 public:
     explicit SatModel(QObject *parent = nullptr);
@@ -89,6 +92,12 @@ public:
         if (i >= 0) return m_outputLabels.value(i);
         return m_outputRaw.isEmpty() ? QStringLiteral("(unset)") : m_outputRaw;
     }
+    // Raw node names (what hurusat-ctl takes) and the picker index derived
+    // from them — the ComboBox binds on the index, not on a label: two
+    // devices can share a description.
+    QString inputRaw() const { return m_inputRaw; }
+    int inputIndex() const { return m_inputRaws.indexOf(m_inputRaw); }
+    int outputIndex() const { return m_outputRaws.indexOf(m_outputRaw); }
     QString sourceLabel() const;
     QString sourceFile() const;
     double levelIn() const { return m_levelIn; }
@@ -159,6 +168,7 @@ private:
     void snap();
     QString presetsDir(bool create) const;
     void makeDemoSpectrum();
+    void seedDemoDevices();
 
     HsPreset m_p;
     QString m_loadedPreset;
@@ -195,5 +205,4 @@ private:
     QString m_inputRaw = QStringLiteral("system");
     QString m_outputRaw;
     QProcess *m_devProc = nullptr;
-    int m_devStage = 0;
 };

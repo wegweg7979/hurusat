@@ -99,12 +99,28 @@ without touching the session. Plugin goes to `~/.local/lib/ladspa/hurusat.so`.
 `bypass` routes audio straight to hardware with no restart (`use` routes
 back); `latency 256`/`latency auto` pins/releases the graph quantum live.
 The emitted chain requests `node.latency = "256/48000"` (~5.3 ms;
-`$HURUSAT_LATENCY` frames, `0` disables). `sources|sinks` list selectable
-devices; `input NAME` taps that Pulse source (mic or sink monitor) through
-the saturator to the output sink instead of presenting `hurusat.sink`
-(`input system` restores it; the default sink is then left alone), and
-`output NAME` selects the playback sink. Input/output changes restart
-PipeWire to apply; in source mode bypass mutes the processed output.
+`$HURUSAT_LATENCY` frames, `0` disables). It is a **request, not a
+guarantee**: the driver owns the quantum, so read back what actually
+happened — `pw-top`'s QUANT column, or `keep quantum:<n>` in the daemon's
+own debug log (`PIPEWIRE_DEBUG=4`), with audio flowing. A private-host A/B
+logged `new quantum:1024->256` while the request was in place and no
+quantum change at all with `HURUSAT_LATENCY=0`, but that graph is not the
+live one, so the live quantum stays unmeasured here.
+`sources|sinks` list selectable devices; `input NAME` taps that source (mic
+or sink monitor) through the saturator to the output sink instead of
+presenting `hurusat.sink` (`input system` restores it; the default sink is
+then left alone), and `output NAME` selects the playback sink. A name ending
+in `.monitor` is a Pulse-layer source: the emitter targets the **sink
+itself** and sets `stream.capture.sink = true` (the native Wayland/PipeWire
+tap), because `<sink>.monitor` exists only inside `pipewire-pulse`. Names are
+validated against the live device list — in a dry run too, since listing is
+read-only — so a typo is refused before anything is written. Selecting a
+device while the chain is **off** only records it (`output recorded: X
+(enable the chain with: hurusat-ctl on)`): it does not install the config or
+enable the chain. Re-selecting the device already selected is a no-op
+(`output already X (no restart)`). Input/output changes restart PipeWire to
+apply; in source mode bypass mutes the processed output, and `off` leaves the
+default sink alone because the chain never owned it in that mode.
 
 When the chain is enabled, `hurusat-gui` is its editor: the preset edits apply
 live and the spectrum is the chain's. The footer has a **chain: on/off** button
@@ -208,10 +224,26 @@ Plugin/chain checks in the same script:
   output by exactly −9.000 dB on the next block, bypass is sample-transparent,
   the shared meter publishes running/frames/levels/96 spectrum bins, and
   deactivate clears the running flag (15 checks)
+- `bin/sat-check` also pins the emitted shapes: a `.monitor` input becomes
+  `stream.capture.sink = true` + `target.object = <sink>` (never the
+  Pulse-layer `<sink>.monitor` name), a mic keeps its plain target, and the
+  default `system` mode still presents `hurusat.sink`
 - `bin/chain-check` runs a private PipeWire daemon (own runtime dir, no session)
   with the `--emit-conf` output: every control accepted, `Bypass` mapped as
   control 0, audio ports 0/1 in and 2/3 out
 - `bin/ctl-check` drives `hurusat-ctl` with `HURUSAT_CTL_DRYRUN=1` in a
-  throwaway HOME: on/off/use/unuse/--no-restart/status/unknown-option, config
-  written with the target and class label, systemd counter flushed before a
-  restart
+  throwaway HOME: on/off/use/unuse/--no-restart/status/unknown option, config
+  written with the target and chain name, `bypass`/`latency` without restart,
+  device selection against a fake `pactl` (sources/sinks listing, source-mode
+  capture target with no virtual sink, monitor→native tap, re-selecting the
+  current input/output = no restart, unlisted names refused, a selection made
+  while the chain is off only recorded, `off` in source mode not touching the
+  default sink), live `pw-metadata` argv against a stub plus the new
+  "pw-metadata not found (package pipewire-utils)" message when it is absent,
+  and source-mode bypass resolving `hurusat.playback` through a stub
+  `wpctl status -n` whose `inspect -n` is rejected
+- `bin/gui-test` runs both Qt suites: the footer pickers bind `currentIndex`
+  through a `Binding` object on `sat.inputIndex`/`outputIndex` (and re-sync
+  after a JS write, which is what a ComboBox activation does), a selection
+  missing from the list reads `<name> (not present)`, and a click during the
+  3 s status poll is not dropped

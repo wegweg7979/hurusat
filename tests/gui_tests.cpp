@@ -279,7 +279,7 @@ void GuiTests::chainToggleDryRun()
             "  off) rm -f \"$conf\" \"$(dirname \"$conf\")/bypassed.marker\"; echo \"removed hurusat config\" ;;\n"
             "  bypass) mkdir -p \"$(dirname \"$conf\")\"; touch \"$(dirname \"$conf\")/bypassed.marker\"; echo \"bypassed: all streams go straight to hardware\" ;;\n"
             "  use) rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo \"default sink -> hurusat\" ;;\n"
-            "  sources) printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n' ;;\n"
+            "  sources) if [ -n \"${SRC_LIST:-}\" ] && [ -f \"$SRC_LIST\" ]; then cat \"$SRC_LIST\"; else printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n'; fi ;;\n"
             "  sinks) printf 'dryrun.sink\\tDry-run Sink\\n' ;;\n"
             "  input) mkdir -p \"$(dirname \"$conf\")\"; printf '%s' \"$2\" > \"$(dirname \"$conf\")/input.marker\"; echo \"input -> $2 (chain restarting)\" ;;\n"
             "  output) echo \"output -> $2 (chain restarting)\" ;;\n"
@@ -306,15 +306,40 @@ void GuiTests::chainToggleDryRun()
     sat.toggleChainBypass();
     QTRY_VERIFY_WITH_TIMEOUT(!sat.chainBypassed() && !sat.chainBusy(), 3000);
 
-    // device pickers: lists via `hurusat-ctl sources|sinks`, selection via input
+    // device pickers: labels via `hurusat-ctl sources|sinks`, selection via
+    // input/output; the picker index comes from the raw node name, because
+    // two devices can share a description.
     QTRY_VERIFY_WITH_TIMEOUT(sat.inputLabels().size() >= 2 && sat.outputLabels().size() >= 1, 3000);
     QCOMPARE(sat.input(), QStringLiteral("System audio (hurusat.sink)"));
+    QCOMPARE(sat.inputIndex(), 0);  // the ComboBox binds on this, not on the label
+    QCOMPARE(sat.inputRaw(), QStringLiteral("system"));
+    QTRY_VERIFY_WITH_TIMEOUT(sat.outputIndex() == 0, 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(sat.output(), QStringLiteral("Dry-run Sink"), 3000);
     sat.setInputIndex(1);
     QCOMPARE(sat.input(), QStringLiteral("Built-in Microphone"));
+    QCOMPARE(sat.inputIndex(), 1);
+    QCOMPARE(sat.inputRaw(), QStringLiteral("alsa_input.pci.hw-mic"));
     QTRY_VERIFY_WITH_TIMEOUT(!sat.chainBusy(), 3000);
     QVERIFY(sat.status().contains(QStringLiteral("input -> alsa_input.pci.hw-mic")));
+    // A selection that drops out of the listing must show as "(not present)"
+    // instead of silently reverting to entry 0.
+    const QString listFile = m_tmp->path() + "/sources.list";
+    QFile lf(listFile);
+    QVERIFY(lf.open(QIODevice::WriteOnly));
+    lf.write("alsa_output.pci.hw-speakers.monitor\tMonitor of Built-in Speakers\n");
+    lf.close();
+    qputenv("SRC_LIST", listFile.toUtf8());
+    sat.refreshDevices();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        sat.inputLabels().contains(QStringLiteral("alsa_input.pci.hw-mic (not present)")), 3000);
+    QCOMPARE(sat.inputIndex(),
+             sat.inputLabels().indexOf(QStringLiteral("alsa_input.pci.hw-mic (not present)")));
+    qunsetenv("SRC_LIST");
+    sat.refreshDevices();
+    QTRY_VERIFY_WITH_TIMEOUT(sat.inputLabels().size() >= 2, 3000);
     sat.setInputIndex(0);
     QTRY_VERIFY_WITH_TIMEOUT(!sat.chainBusy(), 3000);
+    QCOMPARE(sat.inputRaw(), QStringLiteral("system"));
 
     sat.toggleChain();
     QTRY_VERIFY_WITH_TIMEOUT(!sat.chainOn() && !sat.chainBusy(), 3000);

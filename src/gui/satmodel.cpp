@@ -468,10 +468,20 @@ void SatModel::demoSeed()
     hs_preset_clamp(&m_p);
     m_selected = 1;
     m_demo = true;
+    // Drop any host device query the constructor already started: the pickers
+    // are part of the window, and an offscreen demo render must not depend on
+    // this machine's session (nor let a late host list overwrite the seed).
+    if (m_devProc) {
+        m_devProc->disconnect(this);
+        m_devProc->kill();
+        m_devProc->deleteLater();
+        m_devProc = nullptr;
+    }
     makeDemoSpectrum();
     writeShared();
     emit paramsChanged();
     emit selectedChanged();
+    seedDemoDevices();
 }
 
 void SatModel::makeDemoSpectrum()
@@ -494,6 +504,7 @@ void SatModel::makeDemoSpectrum()
 
 void SatModel::refreshChain()
 {
+    if (m_demo) return;  // a demo render must not query the host session
     if (m_ctlProc || m_chainBusy) return;
     QProcess *p = new QProcess(this);
     m_ctlProc = p;
@@ -636,7 +647,11 @@ void SatModel::toggleChainBypass()
 // Applying one restarts PipeWire — the busy text says so.
 void SatModel::setInputIndex(int index)
 {
-    if (m_chainBusy || m_ctlProc) return;
+    // Only a running apply blocks a selection: the 3 s status poll also owns
+    // m_ctlProc, and gating on it dropped every click that landed on a poll
+    // (the ComboBox had already moved, so the choice silently reverted).
+    // runCtlAction takes m_ctlProc over; the poll's own handler then bails.
+    if (m_chainBusy) return;
     if (index < 0 || index >= m_inputRaws.size()) return;
     const QString raw = m_inputRaws.value(index);
     if (raw == m_inputRaw) return;
@@ -648,7 +663,7 @@ void SatModel::setInputIndex(int index)
 
 void SatModel::setOutputIndex(int index)
 {
-    if (m_chainBusy || m_ctlProc) return;
+    if (m_chainBusy) return;
     if (index < 0 || index >= m_outputRaws.size()) return;
     const QString raw = m_outputRaws.value(index);
     if (raw == m_outputRaw) return;
@@ -661,20 +676,26 @@ void SatModel::setOutputIndex(int index)
 void SatModel::refreshDevices()
 {
     if (m_devProc) return;
+    if (m_demo) {  // a demo render must not depend on this machine's session
+        seedDemoDevices();
+        return;
+    }
     startDeviceFetch(true);
 }
 
 void SatModel::startDeviceFetch(bool sources)
 {
-    m_devStage = sources ? 1 : 2;
     const QString prog = QStringLiteral("hurusat-ctl");
     QProcess *p = new QProcess(this);
     m_devProc = p;
     connect(p, &QProcess::errorOccurred, this, [this, p, sources](QProcess::ProcessError) {
         if (m_devProc == p) m_devProc = nullptr;
         p->deleteLater();
-        if (sources) startDeviceFetch(false);
-        else m_devStage = 0;
+        if (sources) {
+            startDeviceFetch(false);
+        } else {
+            setStatus(QStringLiteral("no device list — hurusat-ctl sources/sinks failed"));
+        }
     });
     connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
             this, [this, p, sources](int rc, QProcess::ExitStatus) {
@@ -684,7 +705,6 @@ void SatModel::startDeviceFetch(bool sources)
             parseDevices(sources, QString::fromLocal8Bit(p->readAllStandardOutput()));
         p->deleteLater();
         if (sources) startDeviceFetch(false);
-        else m_devStage = 0;
     });
     p->start(prog, QStringList{sources ? QStringLiteral("sources") : QStringLiteral("sinks")});
 }
@@ -708,13 +728,43 @@ void SatModel::parseDevices(bool sources, const QString &out)
         raws << name;
         labels << (desc.isEmpty() ? name : desc);
     }
+    // A device that is no longer in the listing (unplugged mic, sink renamed)
+    // stays in the list, marked, instead of falling back to entry 0 —
+    // otherwise the picker claims "System audio" while the chain is still
+    // tapping the missing device.
     if (sources) {
+        if (!m_inputRaw.isEmpty() && !raws.contains(m_inputRaw)) {
+            raws << m_inputRaw;
+            labels << m_inputRaw + QStringLiteral(" (not present)");
+        }
         m_inputRaws = raws;
         m_inputLabels = labels;
     } else {
+        if (!m_outputRaw.isEmpty() && !raws.contains(m_outputRaw)) {
+            raws << m_outputRaw;
+            labels << m_outputRaw + QStringLiteral(" (not present)");
+        }
         m_outputRaws = raws;
         m_outputLabels = labels;
     }
+    emit devicesChanged();
+}
+
+// Placeholder in/out entries for --demo: the pickers are part of the window,
+// so an offscreen render should show them filled without asking the host's
+// PipeWire session for anything.
+void SatModel::seedDemoDevices()
+{
+    m_inputRaws = { QStringLiteral("system"),
+                    QStringLiteral("alsa_input.pci-0000_00_1f.3.analog-stereo"),
+                    QStringLiteral("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor") };
+    m_inputLabels = { QStringLiteral("system (system audio)"),
+                      QStringLiteral("Built-in Microphone"),
+                      QStringLiteral("Monitor of Built-in Speakers") };
+    m_outputRaws = { QStringLiteral("alsa_output.pci-0000_00_1f.3.analog-stereo") };
+    m_outputLabels = { QStringLiteral("Built-in Speakers") };
+    m_inputRaw = QStringLiteral("system");
+    m_outputRaw = m_outputRaws.value(0);
     emit devicesChanged();
 }
 

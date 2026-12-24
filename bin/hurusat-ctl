@@ -20,9 +20,15 @@
 # Input selection: "system" (the default) presents the hurusat.sink virtual
 # sink. 'input NAME' instead taps one Pulse source (mic/line-in or a sink
 # monitor) through the chain to the output sink, leaving the default sink
-# alone. Input/output changes rewrite the config and restart PipeWire;
-# bypass and latency never restart. The chain requests a low quantum
-# persistently via node.latency ($HURUSAT_LATENCY frames at emit time).
+# alone. A sink monitor (NAME ending in .monitor) is emitted as the native
+# tap (target.object = the sink itself + stream.capture.sink = true): the
+# Pulse-layer "<sink>.monitor" node name only exists inside pipewire-pulse.
+# Input/output changes rewrite the config and restart PipeWire; bypass and
+# latency never restart. Device names are validated against the live list
+# (also in a dry run: listing is read-only), re-selecting the current device
+# is a no-op, and while the chain is off a selection is only recorded.
+# The chain requests a low quantum persistently via node.latency
+# ($HURUSAT_LATENCY frames at emit time).
 #
 # HURUSAT_CTL_DRYRUN=1 prints the session commands instead of running them.
 set -uo pipefail
@@ -130,22 +136,45 @@ list_devices() {
 }
 
 # Die unless $2 names a device of kind $1 ("sources"/"sinks") that pactl
-# currently lists. Skipped on a dry run and when the listing is empty.
+# currently lists. A dry run validates too — listing is read-only — so a
+# typo'd name is refused before anything is written or restarted; when the
+# listing is empty (no server, no pactl) there is nothing to check against
+# and the selection is taken on trust.
 validate_device() {
     local kind="$1" name="$2" list
-    [ "$DRYRUN" = 1 ] && return 0
     list=$(list_devices "$kind")
     [ -n "$list" ] || return 0
     printf '%s\n' "$list" | awk -F '\t' -v n="$name" '$1 == n { found = 1 } END { exit !found }' \
         || die "no $kind entry named '$name' (see: hurusat-ctl $kind)"
 }
 
-# Numeric PipeWire id of the hurusat.playback node (source mode).
+# Numeric id of the node named $1 from `wpctl status -n`, which prints one
+# line per node as "  <id>. <node.name> [vol: ...]" (a leading "* " marks the
+# default). wpctl is a client of the session manager, so this is the one
+# listing that exists on every WirePlumber install.
+status_node_id() {
+    wpctl status -n 2>/dev/null | awk -v want="$1" '
+        { line = $0
+          sub(/^[^0-9]*/, "", line)              # strip tree glyphs and the * marker
+          if (line !~ /^[0-9]+\. /) next
+          id = line; sub(/\..*/, "", id)
+          rest = line; sub(/^[0-9]+\. /, "", rest); sub(/[ \t].*/, "", rest)
+          if (rest == want) { print id; exit } }'
+}
+
+# Numeric PipeWire id of the hurusat.playback node (source mode). Three
+# routes, because no single one is universally available: `wpctl inspect -n
+# NAME` (WirePlumber's -n is a status/nick flag, and Fedora's 0.5.19 rejects
+# it on inspect), the `wpctl status -n` listing, and pw-dump (from
+# pipewire-utils, which a minimal bootc image does not have at all — then
+# this route is not an option, not a failure).
 playback_id() {
     local id
     id=$(wpctl inspect -n hurusat.playback 2>/dev/null | sed -n 's/^id \([0-9][0-9]*\),.*/\1/p' | head -n 1)
-    [ -n "$id" ] && { printf '%s' "$id"; return 0; }
-    pw-dump 2>/dev/null | awk '/"id":/ { v = $0; gsub(/[^0-9]/, "", v); id = v } /"node\.name": "hurusat\.playback"/ { print id; exit }'
+    [ -n "$id" ] || id=$(status_node_id hurusat.playback)
+    [ -n "$id" ] || id=$(pw-dump 2>/dev/null | awk '/"id":/ { v = $0; gsub(/[^0-9]/, "", v); id = v } /"node\.name": "hurusat\.playback"/ { print id; exit }')
+    [ -n "$id" ] && printf '%s' "$id"
+    return 0
 }
 
 # Mute ($1=1) or unmute ($1=0) the processed output (source-mode bypass).
@@ -268,6 +297,11 @@ latency_cmd() {
             fi
             ;;
     esac
+    # pw-metadata ships in pipewire-utils, which a minimal bootc image does not
+    # carry; saying so beats "is PipeWire running?" when it plainly is.
+    if [ "$DRYRUN" != 1 ] && ! command -v pw-metadata >/dev/null 2>&1; then
+        die "pw-metadata not found (package pipewire-utils) — no live quantum pin on this image; the persistent equivalent is HURUSAT_LATENCY=FRAMES at emit time"
+    fi
     session_cmd pw-metadata -n settings 0 clock.force-quantum "$frames" \
         || die "could not set clock.force-quantum (is PipeWire running?)"
     if [ "$frames" -gt 0 ]; then
@@ -311,13 +345,16 @@ route_after_apply() {
     case "$def" in hurusat*) restore_default ;; esac
 }
 
+# Apply the current state to a live chain: rewrite config, restart, re-route.
+# $1 optionally overrides the recorded input (the caller is changing it), so
+# the input state file is only written after a successful emit.
 apply_live() {
-    local target
+    local input="${1:-$(cur_input)}" target
     target=$(cat "$STATE_DIR/target" 2>/dev/null || hw_sink_name)
-    [ -n "$target" ] || die "no hardware sink recorded for the chain (run: hurusat-ctl retarget)"
-    write_conf "$target" "$(cur_input)"
+    [ -n "$target" ] || die "no hardware sink recorded for the chain (run: hurusat-ctl output NAME)"
+    write_conf "$target" "$input"
     restart_pw
-    route_after_apply "$(cur_input)"
+    route_after_apply "$input"
 }
 
 cmd=${1:-status}; shift || true
@@ -373,7 +410,12 @@ off)
     rm -f "$CONF"
     echo "removed hurusat config"
     restart_pw
-    restore_default
+    # Source mode never owned the default sink, so it is left exactly as the
+    # user had it (the chain's nodes are gone with the config; the recorded
+    # input stays in state for the next 'on').
+    if [ "$(cur_input)" = system ]; then
+        restore_default
+    fi
     ;;
 use)
     if [ "$(cur_input)" != system ]; then
@@ -412,14 +454,19 @@ sinks)
 input)
     sel="${args[0]:-}"
     if [ -z "$sel" ]; then
-        echo "$(cur_input)"
+        printf '%s\n' "$(cur_input)"
     else
         [ "$sel" = system ] || validate_device sources "$sel"
-        printf '%s\n' "$sel" > "$STATE_DIR/input" || die "could not record input $sel"
         if [ -f "$CONF" ]; then
-            echo "input -> $sel"
-            apply_live
+            if [ "$sel" = "$(cur_input)" ]; then
+                echo "input already $sel (no restart)"
+            else
+                echo "input -> $sel"
+                apply_live "$sel"
+            fi
         else
+            mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+            printf '%s\n' "$sel" > "$STATE_DIR/input" || die "could not record input $sel"
             echo "input recorded: $sel (enable the chain with: hurusat-ctl on)"
         fi
     fi
@@ -427,15 +474,30 @@ input)
 output|retarget)
     t="${target_opt:-${args[0]:-}}"
     if [ -z "$t" ] && [ "$cmd" = output ]; then
+        # A bare `output` reports the recorded sink instead of selecting one.
         echo "$(cat "$STATE_DIR/target" 2>/dev/null || echo '(unset)')"
     else
+        # retarget (bare, no argument) keeps its historical fallback: the sink
+        # PipeWire reports as the hardware output right now.
         [ -n "$t" ] || t=$(hw_sink_name)
         [ -n "$t" ] || die "no output sink found (see: hurusat-ctl sinks)"
         validate_device sinks "$t"
-        write_conf "$t" "$(cur_input)"
-        restart_pw
-        route_after_apply "$(cur_input)"
-        echo "output -> $t"
+        if [ ! -f "$CONF" ]; then
+            # Chain not installed: record the choice and install nothing.
+            # Writing the config here used to enable the chain (and restart
+            # PipeWire) behind the caller's back — the window's pickers stay
+            # usable while the chain is idle.
+            mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+            printf '%s\n' "$t" > "$STATE_DIR/target" || die "could not record output $t"
+            echo "output recorded: $t (enable the chain with: hurusat-ctl on)"
+        elif [ "$t" = "$(cat "$STATE_DIR/target" 2>/dev/null)" ]; then
+            echo "output already $t (no restart)"
+        else
+            write_conf "$t" "$(cur_input)"
+            restart_pw
+            route_after_apply "$(cur_input)"
+            echo "output -> $t"
+        fi
     fi
     ;;
 status)
@@ -450,7 +512,7 @@ status)
     echo "routed:   $(case "$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')" in hurusat*) echo yes ;; *) echo no ;; esac)"
     ;;
 *)
-    sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^set -uo pipefail/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

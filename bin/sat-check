@@ -80,6 +80,42 @@ print(f"ok  rendered {len(a)//2} frames, peak {20*__import__('math').log10(peak+
 assert 0.01 < peak < 8.0
 PY
 
+echo "== emit-conf: a sink monitor is the native tap, a mic is itself"
+emit_fail=0
+emit_ok()  { echo "ok  $*"; }
+emit_bad() { echo "FAIL: $*"; emit_fail=1; }
+./hurusat --emit-conf --plugin /nonexistent/hurusat.so --target out.sink \
+    --input alsa_output.pci.hw-speakers.monitor > "$tmp/mon.conf"
+grep -q 'stream.capture.sink = true' "$tmp/mon.conf" \
+    && emit_ok "a .monitor input asks for the sink (stream.capture.sink = true)" \
+    || emit_bad "the monitor tap does not set stream.capture.sink"
+grep -q 'target\.object    = "alsa_output\.pci\.hw-speakers"$' "$tmp/mon.conf" \
+    && emit_ok "the monitor tap targets the sink itself" \
+    || emit_bad "the monitor tap does not target the bare sink name"
+if grep -q 'target\.object.*\.monitor' "$tmp/mon.conf"; then
+    emit_bad "the capture target still names the Pulse-layer <.monitor> node"
+else
+    emit_ok "no .monitor node name is emitted as the capture target"
+fi
+grep -q 'target\.object    = "alsa_output\.pci\.hw-speakers\.monitor"' "$tmp/mon.conf" \
+    && emit_bad "the raw monitor name survived into the config"
+./hurusat --emit-conf --plugin /nonexistent/hurusat.so --target out.sink \
+    --input alsa_input.pci.hw-mic > "$tmp/mic.conf"
+grep -q 'target\.object    = "alsa_input\.pci\.hw-mic"$' "$tmp/mic.conf" \
+    && emit_ok "a mic keeps its plain target.object" \
+    || emit_bad "a mic input was mangled"
+grep -q 'stream\.capture\.sink' "$tmp/mic.conf" \
+    && emit_bad "a mic input was marked as a sink tap" \
+    || emit_ok "a mic input is not marked as a sink tap"
+grep -q 'Audio/Sink' "$tmp/mic.conf" \
+    && emit_bad "source mode still presents a virtual sink" \
+    || emit_ok "source mode presents no virtual sink"
+./hurusat --emit-conf --plugin /nonexistent/hurusat.so --target out.sink > "$tmp/sys.conf"
+grep -q 'node\.name        = "hurusat.sink"' "$tmp/sys.conf" \
+    && emit_ok "the default (system) mode still presents hurusat.sink" \
+    || emit_bad "system mode lost the virtual sink"
+[ "$emit_fail" = 0 ] || exit 1
+
 echo "all CLI checks passed"
 
 echo "== LADSPA host wrapper (bit-identical, live edit, bypass, meters)"

@@ -51,6 +51,9 @@ echo "$out" | grep -q 'default sink -> dryrun.sink' \
     || bad "unuse printed: $out"
 
 expect() { echo "$2" | grep -q -- "$1" && ok "$3" || bad "$3 (got: $2)"; }
+reject() { # reject <pattern> <text> <message>
+    echo "$2" | grep -q -- "$1" && bad "$3" || ok "$3"
+}
 
 # --- bypass / latency / device selection (chain is installed here) ---
 out=$("$ctl" bypass 2>&1) || bad "bypass failed: $out"
@@ -59,6 +62,38 @@ echo "$out" | grep -q 'restarting PipeWire' && bad "bypass restarted PipeWire" |
 out=$("$ctl" latency 256 2>&1) || bad "latency failed: $out"
 expect 'clock.force-quantum 256' "$out" "latency pins the graph quantum live (dry-run)"
 if "$ctl" latency banana >/dev/null 2>&1; then bad "latency banana was accepted"; else ok "latency rejects a non-numeric value"; fi
+
+# The live path with a stub pw-metadata (nothing here touches the session):
+# pw-metadata is in pipewire-utils, which a minimal image may not have, so the
+# real command shape is asserted against a log instead of the session.
+mkdir -p "$tmp/fakebin"
+cat > "$tmp/fakebin/pw-metadata" <<'PWMETAEOF'
+#!/bin/sh
+echo "$*" >> "${PWMETA_LOG:-/dev/null}"
+PWMETAEOF
+chmod +x "$tmp/fakebin/pw-metadata"
+export PWMETA_LOG="$tmp/pwmeta.log"
+: > "$PWMETA_LOG"
+out=$(HURUSAT_CTL_DRYRUN=0 PATH="$tmp/fakebin:$PATH" "$ctl" latency 512 2>&1) || bad "live latency 512 failed: $out"
+expect 'settings 0 clock.force-quantum 512' "$(cat "$PWMETA_LOG")" "latency 512 runs pw-metadata with the frame value"
+expect 'pinned to 512 frames' "$out" "latency 512 reports the pinned quantum"
+out=$(HURUSAT_CTL_DRYRUN=0 PATH="$tmp/fakebin:$PATH" "$ctl" latency auto 2>&1) || bad "live latency auto failed: $out"
+expect 'settings 0 clock.force-quantum 0' "$(cat "$PWMETA_LOG")" "latency auto releases the pin (0)"
+
+# No pw-metadata anywhere: say so, do not blame PipeWire. PATH with only the
+# few tools the script needs to start up (the #! is /usr/bin/env bash).
+nolib="$tmp/nolib"
+mkdir -p "$nolib"
+for t in env bash dirname awk sed cat head grep mkdir rm printf date; do
+    p=$(command -v "$t" 2>/dev/null || true)
+    [ -n "$p" ] && ln -sf "$p" "$nolib/$t"
+done
+if out=$(HURUSAT_CTL_DRYRUN=0 PATH="$nolib" "$ctl" latency 256 2>&1); then
+    bad "latency reported success with no pw-metadata in PATH"
+else
+    expect 'pw-metadata not found' "$out" "latency names the missing pw-metadata instead of blaming PipeWire"
+    expect 'HURUSAT_LATENCY' "$out" "the latency error points at the emit-time request"
+fi
 
 # --- device selection: fake pactl on PATH for this section only ---
 mkdir -p "$tmp/fakebin"
@@ -95,11 +130,89 @@ out=$("$ctl" output alsa_output.pci.hw-speakers 2>&1) || bad "output switch fail
 expect 'node.target  = "alsa_output.pci.hw-speakers"' "$(cat "$conf")" "output switch retargets playback in the emitted config"
 out=$("$ctl" input system 2>&1) || bad "input system failed: $out"
 expect 'name.*=.*"hurusat.sink"' "$(cat "$conf")" "input system restores the virtual sink mode"
-export PATH="$old_path"
 
+# Re-selecting what is already selected is a no-op, not a 2 s PipeWire restart.
+out=$("$ctl" input system 2>&1) || bad "repeat input selection failed: $out"
+expect 'no restart' "$out" "re-selecting the current input reports a no-op"
+reject 'restarting PipeWire' "$out" "re-selecting the current input does not restart PipeWire"
+out=$("$ctl" output alsa_output.pci.hw-speakers 2>&1) || bad "repeat output selection failed: $out"
+expect 'no restart' "$out" "re-selecting the current output reports a no-op"
+reject 'restarting PipeWire' "$out" "re-selecting the current output does not restart PipeWire"
+
+# A name that is not in the live device list is refused (a dry run validates
+# too: the listing is read-only).
+if "$ctl" input alsa_input.nope >/dev/null 2>&1; then
+    bad "input accepted a source that pactl does not list"
+else
+    ok "input refuses a source that pactl does not list"
+fi
+if "$ctl" output alsa_output.nope >/dev/null 2>&1; then
+    bad "output accepted a sink that pactl does not list"
+else
+    ok "output refuses a sink that pactl does not list"
+fi
+
+# A sink monitor is a Pulse-layer name: the config must ask for the sink
+# itself (stream.capture.sink) instead of naming "<sink>.monitor", which only
+# pipewire-pulse synthesizes and the native graph cannot resolve.
+out=$("$ctl" input alsa_output.pci.hw-speakers.monitor 2>&1) || bad "monitor input failed: $out"
+expect 'stream.capture.sink = true' "$(cat "$conf")" "a sink monitor is emitted as the native sink tap"
+expect 'target.object    = "alsa_output.pci.hw-speakers"' "$(cat "$conf")" "the monitor tap targets the sink itself"
+reject 'target.object.*monitor' "$(cat "$conf")" "no .monitor node name is emitted as the capture target"
+expect 'restarting PipeWire' "$out" "monitor input switch restarts to apply (dry-run)"
+out=$("$ctl" input alsa_input.pci.hw-mic 2>&1) || bad "mic input after monitor failed: $out"
+reject 'stream.capture.sink' "$(cat "$conf")" "a mic keeps its plain target.object (no sink tap)"
+expect 'target.object    = "alsa_input.pci.hw-mic"' "$(cat "$conf")" "the mic is emitted as itself"
+
+# Source-mode bypass: the playback pin has no pw-dump (no pipewire-utils) and
+# wpctl 0.5.19 rejects `inspect -n`, so the node id must come from
+# `wpctl status -n`. A stub wpctl rejects the bad spelling and logs what it
+# was asked; DRYRUN=0 exercises the live resolution without any session call.
+cat > "$tmp/fakebin/wpctl" <<'WPCTLEOF'
+#!/bin/sh
+echo "$*" >> "${WPCTL_LOG:-/dev/null}"
+case "$*" in
+"inspect -n hurusat.playback") echo "Error: Unknown option -n" >&2; exit 1 ;;
+"status -n") printf 'Audio\n  |-- Sinks:\n  |      60. dryrun.sink [vol: 1.00]\n  |\n  `-- Streams:\n         77. hurusat.playback [vol: 1.00]\n' ;;
+*) exit 0 ;;
+esac
+WPCTLEOF
+chmod +x "$tmp/fakebin/wpctl"
+export WPCTL_LOG="$tmp/wpctl.log"
+: > "$WPCTL_LOG"
+out=$(HURUSAT_CTL_DRYRUN=0 "$ctl" bypass 2>&1) || bad "source-mode bypass failed: $out"
+expect 'bypassed: processed output muted' "$out" "source-mode bypass reports the muted output"
+expect 'set-mute 77 1' "$(cat "$WPCTL_LOG")" "source-mode bypass resolves hurusat.playback through 'wpctl status -n' and mutes that id"
+reject 'Unknown option' "$out" "source-mode bypass does not depend on 'wpctl inspect -n'"
+rm -f "$tmp/fakebin/wpctl"
+
+# Turning the chain off while a *source* input is selected must not move the
+# user's default sink: the chain never owned it in that mode.
 out=$("$ctl" off 2>&1) || bad "off failed: $out"
 [ -f "$conf" ] && bad "off left the config behind"
 [ -f "$conf" ] || ok "off removes the config"
+reject 'default sink ->' "$out" "off in source mode leaves the user's default sink alone"
+expect 'restarting PipeWire' "$out" "off still restarts PipeWire (the config is gone)"
+
+# Device selection with the chain off records the choice and installs nothing:
+# writing the config here used to enable the chain (and restart PipeWire ~2 s)
+# behind the caller's back, which the window's pickers would have triggered
+# while the chain was idle.
+out=$("$ctl" output alsa_output.pci.hw-speakers 2>&1) || bad "output while off failed: $out"
+expect 'output recorded' "$out" "output while the chain is off is recorded, not applied"
+[ -f "$conf" ] && bad "output while the chain was off installed the chain" || ok "output while the chain is off does not install the chain"
+reject 'restarting PipeWire' "$out" "output while the chain is off does not restart PipeWire"
+out=$("$ctl" input system 2>&1) || bad "input while off failed: $out"
+expect 'input recorded' "$out" "input while the chain is off is recorded, not applied"
+[ -f "$conf" ] && bad "input while the chain was off installed the chain" || ok "input while the chain is off does not install the chain"
+export PATH="$old_path"
+
+# 'off' in system mode still restores the hardware sink: the chain owned the
+# default sink there.
+out=$("$ctl" on 2>&1) || bad "on (for the system-mode off check) failed: $out"
+expect 'node.name        = "hurusat.sink"' "$(cat "$conf")" "the recorded input system brings back sink mode"
+out=$("$ctl" off 2>&1) || bad "off (system mode) failed: $out"
+expect 'default sink ->' "$out" "off in system mode restores the hardware sink"
 
 out=$("$ctl" on --no-restart 2>&1) || bad "on --no-restart failed: $out"
 echo "$out" | grep -q 'restarting PipeWire' && bad "--no-restart restarted the session"

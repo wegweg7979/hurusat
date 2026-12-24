@@ -4,9 +4,12 @@
 #include <QtTest>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQmlExpression>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QTemporaryDir>
+#include <QDir>
+#include <QFile>
 
 #include "satmodel.h"
 #include "theme.h"
@@ -28,6 +31,7 @@ private slots:
     void initTestCase();
     void clickSelectsBand();
     void dragMovesCrossover();
+    void devicePickersFollowModel();
 };
 
 void QmlWiringTests::initTestCase()
@@ -142,6 +146,76 @@ void QmlWiringTests::dragMovesCrossover()
     // dragging counts as one undo step
     sat.undo();
     QVERIFY(qAbs(sat.rawPreset().cross_hz[0] - 400.0f) < 1.0f);
+}
+
+// The device pickers must keep tracking the model: inputIndex/outputIndex are
+// derived from the raw node name (two devices can share a description), and a
+// Binding object survives the currentIndex write the ComboBox itself makes on
+// activation. Before the fix the plain `currentIndex:` binding was dead after
+// the first activation, so a failed switch (or a CLI change) never showed.
+void QmlWiringTests::devicePickersFollowModel()
+{
+    QTemporaryDir tmp;
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = tmp.path() + "/bin";
+    QVERIFY(QDir().mkpath(bin));
+    QFile s(bin + "/hurusat-ctl");
+    QVERIFY(s.open(QIODevice::WriteOnly));
+    s.write("#!/bin/sh\n"
+            "case \"$1\" in\n"
+            "  sources) printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n"
+            "alsa_output.pci.hw-speakers.monitor\\tMonitor of Built-in Speakers\\n' ;;\n"
+            "  sinks) printf 'dryrun.sink\\tDry-run Sink\\n' ;;\n"
+            "  status) echo 'conf:     (none)'; echo 'target:   dryrun.sink' ;;\n"
+            "esac\n");
+    s.close();
+    s.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    qputenv("PATH", (bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    qputenv("XDG_CONFIG_HOME", (tmp.path() + "/config").toUtf8());
+    qputenv("XDG_RUNTIME_DIR", tmp.path().toUtf8());
+    qunsetenv("HURUSAT_SHARED");
+
+    SatModel sat;
+    QTRY_VERIFY_WITH_TIMEOUT(sat.inputLabels().size() >= 3, 4000);  // system + 2 sources
+    QTRY_VERIFY_WITH_TIMEOUT(sat.inputIndex() == 0, 4000);
+
+    Theme theme(QStringLiteral("/nonexistent"));
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+    engine.rootContext()->setContextProperty(QStringLiteral("sat"), &sat);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(HURUSAT_SOURCE_DIR "/src/gui/Main.qml")));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "Main.qml failed to load");
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    QVERIFY(window);
+    window->resize(1160, 820);
+    window->show();
+    QTest::qWait(400);
+
+    QQuickItem *root = window->contentItem();
+    QQuickItem *inPicker = findByName(root, QStringLiteral("inputPicker"));
+    QQuickItem *outPicker = findByName(root, QStringLiteral("outputPicker"));
+    QVERIFY2(inPicker && outPicker, "device pickers not found");
+    QCOMPARE(inPicker->property("count").toInt(), sat.inputLabels().size());
+    QCOMPARE(outPicker->property("count").toInt(), sat.outputLabels().size());
+    QCOMPARE(inPicker->property("currentIndex").toInt(), sat.inputIndex());
+    QCOMPARE(outPicker->property("currentIndex").toInt(), sat.outputIndex());
+    QVERIFY2(outPicker->property("count").toInt() > 0, "the output picker is empty");
+
+    // Falsify the binding claim above: ComboBox writes currentIndex itself on
+    // activation, which kills a plain `currentIndex:` binding for good. A
+    // Binding object survives it, so the next devicesChanged re-syncs the
+    // picker instead of leaving it stuck on the stale item. The write goes
+    // through JS on purpose — that is what the ComboBox does on activation,
+    // and a JS assignment is what kills a `currentIndex:` binding (a C++
+    // setProperty does not reproduce it, so the test would pass either way).
+    QQmlExpression assign(engine.rootContext(), inPicker, QStringLiteral("currentIndex = 2"));
+    assign.evaluate();
+    QCOMPARE(inPicker->property("currentIndex").toInt(), 2);
+    sat.refreshDevices();  // re-reads sources+sinks, emits devicesChanged
+    QTRY_COMPARE_WITH_TIMEOUT(inPicker->property("currentIndex").toInt(), sat.inputIndex(), 4000);
+
+    qputenv("PATH", oldPath);
 }
 
 QTEST_MAIN(QmlWiringTests)

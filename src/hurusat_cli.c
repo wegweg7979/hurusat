@@ -50,6 +50,8 @@ static void usage(FILE *out)
         "  --emit-conf        print the PipeWire filter-chain config block\n"
         "  --plugin PATH      plugin path to write into the emitted config\n"
         "  --target NAME      hardware sink to attach the chain playback to\n"
+        "  --input NAME       tap that Pulse source (\"system\" presents the chain node;\n"
+        "                     a SINK.monitor name becomes the native sink tap)\n"
         "  --print-config     print the effective preset and exit\n"
         "  --list-models      list distortion styles\n"
         "  --list-presets     list preset names\n");
@@ -93,10 +95,15 @@ static int latency_frames(const char *envname)
     return 256;
 }
 
-static void print_conf_string(const char *s)
+/* Emit s as a quoted SPA string, escaped, using at most n bytes. Device names
+ * come from the session's node names; none of them may break out of the SPA
+ * string they are interpolated into. The length limit exists so a Pulse
+ * monitor suffix can be dropped while the remainder stays escaped. */
+static void print_conf_string_n(const char *s, size_t n)
 {
     putchar('"');
-    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; ++p) {
+    for (const unsigned char *p = (const unsigned char *)(s ? s : "");
+         n-- > 0 && *p; ++p) {
         if (*p == '"' || *p == '\\') { putchar('\\'); putchar(*p); }
         else if (*p < 0x20 || *p == 0x7f) putchar(' ');
         else putchar(*p);
@@ -104,11 +111,30 @@ static void print_conf_string(const char *s)
     putchar('"');
 }
 
+static void print_conf_string(const char *s)
+{
+    print_conf_string_n(s, s ? strlen(s) : 0);
+}
+
+/* A Pulse sink-monitor source name ("<sink>.monitor"). */
+static int ends_with_monitor(const char *s)
+{
+    size_t n = s ? strlen(s) : 0;
+    return n > 8 && strcmp(s + n - 8, ".monitor") == 0;
+}
+
 static void emit_conf(const char *plugin, const char *target, const char *input)
 {
     const char *pl = (plugin && *plugin) ? plugin : "";
     const int lat = latency_frames("HURUSAT_LATENCY");
     const int source_mode = input && *input && strcmp(input, "system") != 0;
+    /* A sink monitor is a Pulse-layer name: the native graph has no
+     * "<sink>.monitor" node to point at (pipewire-pulse synthesizes the
+     * source). WirePlumber links a capture node to a sink's monitor ports
+     * only when the stream asks for the sink (stream.capture.sink) and the
+     * target is the sink itself, so the suffix comes off and the flag goes
+     * on — the same config then works with or without the Pulse layer. */
+    const int monitor_tap = source_mode && ends_with_monitor(input);
     printf("# hurusat - PipeWire filter chain\n");
     if (lat > 0) printf("# node latency request: %d/48000 frames (~%.1f ms; $HURUSAT_LATENCY)\n", lat, lat * 1000.0 / 48000);
     if (source_mode) { printf("# input: source "); print_conf_string(input); printf(" (capture target; no virtual sink)\n"); }
@@ -142,8 +168,12 @@ static void emit_conf(const char *plugin, const char *target, const char *input)
         printf("                audio.position   = [ FL FR ]\n");
         if (lat > 0) printf("                node.latency     = \"%d/48000\"\n", lat);
         printf("                node.passive     = true\n");
+        if (monitor_tap) printf("                stream.capture.sink = true\n");
         printf("                target.object    = ");
-        print_conf_string(input);
+        /* A monitor tap targets the sink itself: its monitor ports are what
+         * WirePlumber connects when stream.capture.sink is set. */
+        if (monitor_tap) print_conf_string_n(input, strlen(input) - 8);
+        else print_conf_string(input);
         printf("\n");
     } else {
         printf("                node.name        = \"hurusat.sink\"\n");
