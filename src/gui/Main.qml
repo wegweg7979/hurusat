@@ -159,6 +159,8 @@ ApplicationWindow {
                     ComboBox {
                         id: inputPicker
                         objectName: "inputPicker"
+                        enabled: !sat.racked
+                        opacity: sat.racked ? 0.45 : 1.0
                         Layout.preferredWidth: 250
                         model: sat.inputLabels
                         // The widget writes currentIndex itself on activation,
@@ -184,6 +186,8 @@ ApplicationWindow {
                     ComboBox {
                         id: outputPicker
                         objectName: "outputPicker"
+                        enabled: !sat.racked
+                        opacity: sat.racked ? 0.45 : 1.0
                         Layout.preferredWidth: 250
                         model: sat.outputLabels
                         Binding {
@@ -202,6 +206,8 @@ ApplicationWindow {
                     }
                     Rectangle {
                         objectName: "devicesRefresh"
+                        enabled: !sat.racked
+                        opacity: sat.racked ? 0.45 : 1.0
                         width: 74; height: 24; radius: 3
                         color: theme.lighterBackground
                         Text { anchors.centerIn: parent; text: "refresh"; font.family: theme.fontFamily; font.pixelSize: 11; color: theme.foreground }
@@ -228,6 +234,13 @@ ApplicationWindow {
                            color: sat.chainOn ? theme.darkBackground : theme.foreground }
                     MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                         onClicked: sat.toggleChain() }
+                }
+                Text {
+                    visible: sat.racked
+                    objectName: "rackHint"
+                    text: "slot " + (sat.rackSlot + 1) + " — in/out follow the chain (routing is set in hururack)"
+                    font.family: theme.fontFamily; font.pixelSize: 11
+                    color: theme.yellow
                 }
                 Rectangle {
                     id: bypassButton
@@ -346,7 +359,7 @@ ApplicationWindow {
                 Rectangle {
                     width: 70; height: 28; radius: 3
                     color: theme.accent
-                    Text { anchors.centerIn: parent; text: "save"; font.family: theme.fontFamily; font.pixelSize: 12; color: theme.darkBackground }
+Text { anchors.centerIn: parent; text: "save"; font.family: theme.fontFamily; font.pixelSize: 12; color: theme.darkBackground }
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor

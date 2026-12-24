@@ -506,6 +506,53 @@ void SatModel::refreshChain()
 {
     if (m_demo) return;  // a demo render must not query the host session
     if (m_ctlProc || m_chainBusy) return;
+    // Stage 1: rack membership, so the pickers can lock while this saturator
+    // is a hururack slot. rc 0 with a slot number = racked; anything else
+    // (label absent, hururack not installed) = standalone. The status read
+    // below then follows the matching ctl, exactly as the toggles do.
+    m_chainStage = 1;
+    QProcess *probe = new QProcess(this);
+    m_ctlProc = probe;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    probe->setProcessEnvironment(env);
+    connect(probe, &QProcess::errorOccurred, this, [this, probe](QProcess::ProcessError) {
+        if (m_ctlProc != probe) { probe->deleteLater(); return; }
+        m_ctlProc = nullptr;
+        const bool was = m_racked;
+        m_racked = false;
+        m_rackSlot = -1;
+        m_chainStage = 0;
+        if (was) emit chainChanged();
+        refreshChainStatus();
+    });
+    connect(probe, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this, probe](int rc, QProcess::ExitStatus status) {
+        if (m_ctlProc != probe) { probe->deleteLater(); return; }
+        m_ctlProc = nullptr;
+        bool racked = false;
+        int slot = -1;
+        if (status == QProcess::NormalExit && rc == 0) {
+            bool ok = false;
+            const int v = QString::fromLocal8Bit(probe->readAllStandardOutput()).trimmed().toInt(&ok);
+            if (ok && v >= 0) { racked = true; slot = v; }
+        }
+        probe->deleteLater();
+        if (racked != m_racked || slot != m_rackSlot) {
+            m_racked = racked;
+            m_rackSlot = slot;
+            emit chainChanged();
+        }
+        m_chainStage = 0;
+        refreshChainStatus();
+    });
+    probe->start(QStringLiteral("hururack"),
+                 QStringList{QStringLiteral("--slot-of"), QStringLiteral("hurusat_sat")});
+}
+
+void SatModel::refreshChainStatus()
+{
+    if (m_demo) return;  // a demo render must not query the host session
+    if (m_ctlProc || m_chainBusy) return;
     QProcess *p = new QProcess(this);
     m_ctlProc = p;
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
@@ -544,7 +591,10 @@ void SatModel::refreshChain()
 
         p->deleteLater();
     });
-    p->start(QStringLiteral("hurusat-ctl"), QStringList{QStringLiteral("status")});
+    // While racked the rack chain owns the state, so read it from
+    // hururack-ctl; otherwise our own ctl, as before.
+    p->start(m_racked ? QStringLiteral("hururack-ctl") : QStringLiteral("hurusat-ctl"),
+             QStringList{QStringLiteral("status")});
 }
 
 void SatModel::toggleChain()
@@ -554,19 +604,22 @@ void SatModel::toggleChain()
     emit chainChanged();
     QProcess *p = new QProcess(this);
     m_ctlProc = p;
+    // While racked this button drives the rack chain (hururack-ctl), as
+    // the sibling windows do; standalone it drives our own chain.
+    const QString prog = m_racked ? QStringLiteral("hururack-ctl") : QStringLiteral("hurusat-ctl");
     const QString action = m_chainOn ? QStringLiteral("off") : QStringLiteral("on");
     setStatus(action == QLatin1String("on")
                   ? QStringLiteral("enabling the hurusat chain — PipeWire restarts, audio drops ~2 s…")
                   : QStringLiteral("disabling the hurusat chain — PipeWire restarts, audio drops ~2 s…"));
-    connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError) {
+    connect(p, &QProcess::errorOccurred, this, [this, p, prog](QProcess::ProcessError) {
         if (m_ctlProc == p) m_ctlProc = nullptr;
         m_chainBusy = false;
         emit chainChanged();
-        setStatus(QStringLiteral("hurusat-ctl is not available (install it with 'make install')"));
+        setStatus(QStringLiteral("%1 is not available (install it with 'make install')").arg(prog));
         p->deleteLater();
     });
     connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-            this, [this, p, action](int rc, QProcess::ExitStatus) {
+            this, [this, p, action, prog](int rc, QProcess::ExitStatus) {
         QString out = QString::fromLocal8Bit(p->readAllStandardOutput());
         const QString err = QString::fromLocal8Bit(p->readAllStandardError()).trimmed();
         const QStringList lines = out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
@@ -577,14 +630,14 @@ void SatModel::toggleChain()
         if (action == QLatin1String("off") && rc == 0) m_chainOn = false;
         emit chainChanged();
         if (rc != 0)
-            setStatus(err.isEmpty() ? QStringLiteral("hurusat-ctl %1 failed (rc %2)").arg(action).arg(rc)
+            setStatus(err.isEmpty() ? QStringLiteral("%1 %2 failed (rc %3)").arg(prog, action).arg(rc)
                                     : err);
         else
             setStatus(last.isEmpty() ? QStringLiteral("chain %1").arg(action) : last);
         p->deleteLater();
         QTimer::singleShot(1200, this, &SatModel::refreshChain);
     });
-    p->start(QStringLiteral("hurusat-ctl"), QStringList{action});
+    p->start(prog, QStringList{action});
 }
 
 
@@ -593,7 +646,7 @@ void SatModel::toggleChain()
 void SatModel::runCtlAction(const QString &action, const QStringList &args, const QString &busyText)
 {
     if (m_chainBusy) return;
-    const QString prog = QStringLiteral("hurusat-ctl");
+    const QString prog = m_racked ? QStringLiteral("hururack-ctl") : QStringLiteral("hurusat-ctl");
     m_chainBusy = true;
     emit chainChanged();
     setStatus(busyText);

@@ -228,5 +228,43 @@ out=$("$ctl" status 2>&1) || bad "status failed: $out"
 echo "$out" | grep -q 'plugin:   ' || bad "status missing plugin line"
 echo "$out" | grep -q 'target:   dryrun.sink' && ok "status reports state" || bad "status printed: $out"
 
+
+# --- racked lock: while hurusat_sat is a hururack slot, input/output/retarget
+# refuse and touch nothing; reads and everything else stay as they are. A
+# stub hururack (HURUSAT_RACK_BIN) answering slot 3 is the rack; a stub
+# exiting 1 is the standalone case the sections above already ran.
+mkdir -p "$tmp/fakebin"
+cat > "$tmp/fakebin/hururack" <<'RACKEOF'
+#!/bin/sh
+if [ "$1" = --slot-of ] && [ "$2" = hurusat_sat ]; then echo 3; exit 0; fi
+exit 1
+RACKEOF
+chmod +x "$tmp/fakebin/hururack"
+
+conf_before=$(cat "$conf" 2>/dev/null)
+state_before=$(cat "$XDG_STATE_HOME/hurusat/target" 2>/dev/null; cat "$XDG_STATE_HOME/hurusat/input" 2>/dev/null)
+if out=$(HURUSAT_RACK_BIN="$tmp/fakebin/hururack" "$ctl" input alsa_input.pci.hw-mic 2>&1); then
+    bad "racked input was accepted"
+else
+    expect 'hururack slot 3' "$out" "racked input refuses with the rack message"
+    expect 'hururack-ctl input' "$out" "racked input points at hururack-ctl"
+fi
+if out=$(HURUSAT_RACK_BIN="$tmp/fakebin/hururack" "$ctl" output alsa_output.pci.hw-speakers 2>&1); then
+    bad "racked output was accepted"
+else
+    expect 'hururack slot 3' "$out" "racked output refuses with the rack message"
+fi
+if "$ctl" retarget >/dev/null 2>&1; then
+    bad "racked retarget was accepted"
+else
+    ok "racked retarget refuses"
+fi
+[ "$(cat "$conf" 2>/dev/null)" = "$conf_before" ] && ok "racked refusals left the config untouched" || bad "racked refusals rewrote the config"
+[ "$(cat "$XDG_STATE_HOME/hurusat/target" 2>/dev/null; cat "$XDG_STATE_HOME/hurusat/input" 2>/dev/null)" = "$state_before" ] && ok "racked refusals left the state files untouched" || bad "racked refusals wrote state"
+out=$("$ctl" input 2>&1) && expect 'system' "$out" "a bare input read still works while racked" || bad "bare input read failed while racked: $out"
+out=$("$ctl" status 2>&1) || bad "status while racked failed: $out"
+out=$(HURUSAT_RACK_BIN=/nonexistent "$ctl" input system 2>&1) || bad "standalone input failed: $out"
+expect 'input already system (no restart)' "$out" "standalone input is unaffected by the lock"
+
 [ "$fail" = 0 ] && echo "all ctl checks passed"
 exit $fail

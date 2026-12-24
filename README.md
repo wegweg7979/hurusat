@@ -117,7 +117,10 @@ validated against the live device list — in a dry run too, since listing is
 read-only — so a typo is refused before anything is written. Selecting a
 device while the chain is **off** only records it (`output recorded: X
 (enable the chain with: hurusat-ctl on)`): it does not install the config or
-enable the chain. Re-selecting the device already selected is a no-op
+enable the chain. While `hurusat_sat` is a hururack slot the rack owns this
+routing — `hurusat-ctl input|output|retarget` selections refuse (exit 1,
+nothing written, no restart) and point at `hururack-ctl input|output`; bare
+`input`/`output` reads and `status` are unaffected. Re-selecting the device already selected is a no-op
 (`output already X (no restart)`). Input/output changes restart PipeWire to
 apply; in source mode bypass mutes the processed output, and `off` leaves the
 default sink alone because the chain never owned it in that mode.
@@ -129,7 +132,14 @@ restarts so audio drops ~2 s) and polls `hurusat-ctl status` every 3 s so it
 follows changes made from a terminal. Next to it, a **bypass: on/off** button
 while the chain is on (`hurusat-ctl bypass|use`, no restart), and footer
 **in:/out:** pickers (from `hurusat-ctl sources|sinks`) for the input source
-and output sink (applying one restarts the chain). While the chain is on, Play is refused:
+and output sink (applying one restarts the chain). While the saturator is a
+slot in the hururack rack (`hururack --slot-of hurusat_sat` finds it), the
+rack owns routing: the pickers and refresh are disabled and dimmed with a
+`slot N — in/out follow the chain (routing is set in hururack)` hint, and
+`hurusat-ctl input|output|retarget` refuse without touching state, config or
+the session (use `hururack-ctl input|output`); bare reads still work. The
+chain/bypass buttons then drive the rack's chain (`hururack-ctl`), as they do
+in the sibling windows. While the chain is on, Play is refused:
 the standalone preview engine (its own ffmpeg → paplay sink) would otherwise be
 processed a second time by the chain.
 

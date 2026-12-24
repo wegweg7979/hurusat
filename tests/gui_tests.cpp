@@ -4,6 +4,7 @@
 
 #include <QProcess>
 #include <QTemporaryDir>
+#include <QFileInfo>
 
 #include "hurusat_shared.h"
 #include "satmodel.h"
@@ -24,6 +25,7 @@ private slots:
     void engineTestSource();
     void engineFileSource();
     void chainToggleDryRun();
+    void rackedLocksRouting();
 
 private:
     QTemporaryDir *m_tmp = nullptr;
@@ -343,6 +345,53 @@ void GuiTests::chainToggleDryRun()
 
     sat.toggleChain();
     QTRY_VERIFY_WITH_TIMEOUT(!sat.chainOn() && !sat.chainBusy(), 3000);
+
+    qputenv("PATH", oldPath);
+}
+
+// While hurusat_sat is a hururack slot the rack owns routing: the model
+// must report racked (slot 0 from the stub `hururack`), so Main.qml disables
+// the pickers and the ctl refuses input/output/retarget (ctl-check covers
+// the refusal). A stub exiting 1 must leave the model exactly as today.
+void GuiTests::rackedLocksRouting()
+{
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + "/bin";
+    QVERIFY(QDir().mkpath(bin));
+    auto writeStub = [&bin](const QString &name, const QString &body) {
+        QFile f(bin + "/" + name);
+        QVERIFY2(f.open(QIODevice::WriteOnly), qPrintable(name));
+        f.write(body.toLatin1());
+        f.close();
+        QVERIFY(QFile::setPermissions(bin + "/" + name,
+                                      QFileInfo(bin + "/" + name).permissions()
+                                          | QFileDevice::ExeOwner));
+    };
+    writeStub(QStringLiteral("hururack"),
+              "#!/bin/sh\nif [ \"$1\" = --slot-of ]; then echo 0; exit 0; fi\nexit 1\n");
+    writeStub(QStringLiteral("hururack-ctl"),
+              "#!/bin/sh\n"
+              "case \"$1\" in\n"
+              "  status) printf 'conf:     /tmp/90-hururack-sink.conf\\ntarget:   dryrun.sink\\ninput:    system\\nbypassed: no\\n' ;;\n"
+              "esac\n");
+    qputenv("PATH", (bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    SatModel sat;
+    QTRY_VERIFY_WITH_TIMEOUT(sat.racked(), 3000);
+    QCOMPARE(sat.rackSlot(), 0);
+    QTRY_VERIFY_WITH_TIMEOUT(sat.chainOn(), 3000);
+
+    writeStub(QStringLiteral("hururack"), "#!/bin/sh\nexit 1\n");
+    writeStub(QStringLiteral("hurusat-ctl"),
+              "#!/bin/sh\n"
+              "case \"$1\" in\n"
+              "  status) printf 'conf:     (none)\\ntarget:   dryrun.sink\\ninput:    system\\nbypassed: no\\n' ;;\n"
+              "  sources) printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n' ;;\n"
+              "  sinks) printf 'dryrun.sink\\tDry-run Sink\\n' ;;\n"
+              "esac\n");
+    QTRY_VERIFY_WITH_TIMEOUT(!sat.racked(), 5000);
+    QCOMPARE(sat.rackSlot(), -1);
+    QTRY_VERIFY_WITH_TIMEOUT(!sat.chainOn(), 3000);
 
     qputenv("PATH", oldPath);
 }

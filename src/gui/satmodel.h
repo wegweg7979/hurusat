@@ -47,6 +47,8 @@ class SatModel : public QObject
     Q_PROPERTY(bool chainOn READ chainOn NOTIFY chainChanged)
     Q_PROPERTY(bool chainBusy READ chainBusy NOTIFY chainChanged)
     Q_PROPERTY(bool chainBypassed READ chainBypassed NOTIFY chainChanged)
+    Q_PROPERTY(bool racked READ racked NOTIFY chainChanged)
+    Q_PROPERTY(int rackSlot READ rackSlot NOTIFY chainChanged)
     Q_PROPERTY(QStringList inputLabels READ inputLabels NOTIFY devicesChanged)
     Q_PROPERTY(QStringList outputLabels READ outputLabels NOTIFY devicesChanged)
     Q_PROPERTY(QString input READ input NOTIFY devicesChanged)
@@ -79,6 +81,8 @@ public:
     bool chainOn() const { return m_chainOn; }
     bool chainBusy() const { return m_chainBusy; }
     bool chainBypassed() const { return m_chainBypassed; }
+    bool racked() const { return m_racked; }
+    int rackSlot() const { return m_rackSlot; }
     QStringList inputLabels() const { return m_inputLabels; }
     QStringList outputLabels() const { return m_outputLabels; }
     QString input() const
@@ -158,6 +162,7 @@ signals:
 private slots:
     void poll();
     void refreshChain();
+    void refreshChainStatus();
     void runCtlAction(const QString &action, const QStringList &args, const QString &busyText);
     void startDeviceFetch(bool sources);
     void parseDevices(bool sources, const QString &out);
@@ -198,6 +203,11 @@ private:
     bool m_chainOn = false;
     bool m_chainBusy = false;
     bool m_chainBypassed = false;
+    // hururack slot membership (`hururack --slot-of hurusat_sat`), refreshed
+    // from the chain poll: while racked the rack owns in/out routing.
+    bool m_racked = false;
+    int m_rackSlot = -1;
+    int m_chainStage = 0; // 0 idle, 1 = hururack --slot-of in flight
     QStringList m_inputRaws{QStringLiteral("system")};
     QStringList m_inputLabels{QStringLiteral("System audio (hurusat.sink)")};
     QStringList m_outputRaws;

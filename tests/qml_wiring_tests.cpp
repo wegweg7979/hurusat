@@ -10,6 +10,7 @@
 #include <QTemporaryDir>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 
 #include "satmodel.h"
 #include "theme.h"
@@ -32,6 +33,7 @@ private slots:
     void clickSelectsBand();
     void dragMovesCrossover();
     void devicePickersFollowModel();
+    void rackedLocksPickers();
 };
 
 void QmlWiringTests::initTestCase()
@@ -214,6 +216,83 @@ void QmlWiringTests::devicePickersFollowModel()
     QCOMPARE(inPicker->property("currentIndex").toInt(), 2);
     sat.refreshDevices();  // re-reads sources+sinks, emits devicesChanged
     QTRY_COMPARE_WITH_TIMEOUT(inPicker->property("currentIndex").toInt(), sat.inputIndex(), 4000);
+
+    qputenv("PATH", oldPath);
+}
+
+// While hurusat_sat is a hururack slot (stub `hururack` answering slot 0 on
+// PATH), the real pickers from Main.qml must be disabled and dimmed, the
+// rack hint visible, and the refresh button disabled. A stub exiting 1
+// leaves them enabled, exactly as today.
+void QmlWiringTests::rackedLocksPickers()
+{
+    QTemporaryDir tmp;
+    qputenv("XDG_CONFIG_HOME", (tmp.path() + "/config").toUtf8());
+    qputenv("XDG_RUNTIME_DIR", tmp.path().toUtf8());
+    qunsetenv("HURUSAT_SHARED");
+
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = tmp.path() + "/bin";
+    QVERIFY(QDir().mkpath(bin));
+    auto writeStub = [&bin](const QString &name, const QString &body) {
+        QFile f(bin + "/" + name);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(body.toLatin1());
+        f.close();
+        QVERIFY(QFile::setPermissions(bin + "/" + name,
+                                      QFileInfo(bin + "/" + name).permissions()
+                                          | QFileDevice::ExeOwner));
+    };
+    writeStub(QStringLiteral("hururack"),
+              "#!/bin/sh\nif [ \"$1\" = --slot-of ]; then echo 0; exit 0; fi\nexit 1\n");
+    writeStub(QStringLiteral("hururack-ctl"),
+              "#!/bin/sh\ncase \"$1\" in\n"
+              "  status) printf 'conf: /tmp/90-hururack-sink.conf\\ntarget: dryrun.sink\\ninput: system\\nbypassed: no\\n' ;;\n"
+              "  sources|sinks) exit 0 ;;\n"
+              "esac\n");
+    writeStub(QStringLiteral("hurusat-ctl"),
+              "#!/bin/sh\ncase \"$1\" in\n"
+              "  sources) printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n' ;;\n"
+              "  sinks) printf 'dryrun.sink\\tDry-run Sink\\n' ;;\n"
+              "  status) printf 'conf: (none)\\ntarget: dryrun.sink\\ninput: system\\nbypassed: no\\n' ;;\n"
+              "esac\n");
+    qputenv("PATH", (bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    SatModel sat;
+    Theme theme(QStringLiteral("/nonexistent"));
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+    engine.rootContext()->setContextProperty(QStringLiteral("sat"), &sat);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(HURUSAT_SOURCE_DIR "/src/gui/Main.qml")));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "Main.qml failed to load");
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    QVERIFY(window);
+    window->resize(1160, 820);
+    window->show();
+
+    QQuickItem *inPicker = findByName(window->contentItem(), QStringLiteral("inputPicker"));
+    QQuickItem *outPicker = findByName(window->contentItem(), QStringLiteral("outputPicker"));
+    QQuickItem *refresh = findByName(window->contentItem(), QStringLiteral("devicesRefresh"));
+    QQuickItem *hint = findByName(window->contentItem(), QStringLiteral("rackHint"));
+    QVERIFY2(inPicker && outPicker && refresh && hint, "picker row not found");
+
+    QTRY_VERIFY_WITH_TIMEOUT(sat.racked(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(!inPicker->property("enabled").toBool(), 3000);
+    QVERIFY(!outPicker->property("enabled").toBool());
+    QVERIFY(!refresh->property("enabled").toBool());
+    QVERIFY(qAbs(inPicker->property("opacity").toDouble() - 0.45) < 0.01);
+    QVERIFY(hint->property("visible").toBool());
+    QVERIFY2(hint->property("text").toString().contains(QStringLiteral("slot 1")),
+             qPrintable(hint->property("text").toString()));
+    QVERIFY2(hint->property("text").toString().contains(QStringLiteral("hururack")),
+             qPrintable(hint->property("text").toString()));
+
+    writeStub(QStringLiteral("hururack"), "#!/bin/sh\nexit 1\n");
+    QTRY_VERIFY_WITH_TIMEOUT(!sat.racked(), 6000);
+    QTRY_VERIFY_WITH_TIMEOUT(inPicker->property("enabled").toBool(), 3000);
+    QVERIFY(outPicker->property("enabled").toBool());
+    QVERIFY(refresh->property("enabled").toBool());
+    QVERIFY(!hint->property("visible").toBool());
 
     qputenv("PATH", oldPath);
 }
