@@ -387,6 +387,223 @@ static void test_slopes(void)
     }
 }
 
+/* Max |a-b| over n interleaved samples. */
+static double max_diff(const float *a, const float *b, int n)
+{
+    double m = 0.0;
+    for (int i = 0; i < n; ++i) {
+        double d = fabs((double)a[i] - (double)b[i]);
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+/* Max adjacent-sample step (per channel) over frames [from, from+len). */
+static double max_adjacent(const float *buf, int from, int len)
+{
+    double m = 0.0;
+    for (int i = from; i < from + len; ++i)
+        for (int c = 0; c < 2; ++c) {
+            double d = fabs((double)buf[2 * i + c] - (double)buf[2 * (i - 1) + c]);
+            if (d > m) m = d;
+        }
+    return m;
+}
+
+static void test_mid_side(void)
+{
+    enum { N = 16384 };
+    static float in_lr[2 * N], in_ab[2 * N], out_ms[2 * N], out_ab[2 * N],
+        out_lr[2 * N];
+    /* A (1 kHz, mid) and B (2.5 kHz, side): L = A+B, R = A-B, so the
+     * mid/side pair of the LR input is exactly (A, B). */
+    for (int i = 0; i < N; ++i) {
+        double a = 0.30 * sin(2.0 * M_PI * 1000.0 * i / FS);
+        double b = 0.20 * sin(2.0 * M_PI * 2500.0 * i / FS + 0.4);
+        in_lr[2 * i] = (float)(a + b);
+        in_lr[2 * i + 1] = (float)(a - b);
+        in_ab[2 * i] = (float)a;
+        in_ab[2 * i + 1] = (float)b;
+    }
+
+    /* Clean 4-band: the chain is linear, so M/S commutes with L/R at every
+     * crossover slope (up to float rounding in the transform itself). */
+    static const int slopes[3] = { 12, 24, 48 };
+    for (int si = 0; si < 3; ++si) {
+        HsPreset p = base_preset(HS_CLEAN, 0, 1);
+        p.slope = slopes[si];
+        p.bands = 4;
+        p.cross_hz[0] = 200; p.cross_hz[1] = 1500; p.cross_hz[2] = 6000;
+        for (int b = 0; b < 4; ++b) p.band[b].style = HS_CLEAN;
+        HsState st;
+        setup(&st, &p);
+        memcpy(out_lr, in_lr, sizeof(out_lr));
+        run_mono(&st, out_lr, N);
+        HsPreset q = p;
+        q.stereo = HS_STEREO_MS;
+        setup(&st, &q);
+        memcpy(out_ms, in_lr, sizeof(out_ms));
+        run_mono(&st, out_ms, N);
+        double d = max_diff(out_lr, out_ms, 2 * N);
+        printf("     clean 4-band slope %2d: max |ms-lr| %.3g\n", slopes[si], d);
+        char what[96];
+        snprintf(what, sizeof(what),
+                 "clean 4-band slope %d: ms output equals lr output", slopes[si]);
+        check(d < 1e-4, what);
+    }
+
+    /* Decomposition, through a saturating 4-band preset: the MS render of
+     * (A+B, A-B) must equal the LR engine fed (A, B), recombined as
+     * a'+b' / a'-b' -- the per-channel machinery (crossover tree, shaper
+     * state, tone, dry lines) runs on M/S exactly as on L/R. */
+    HsPreset juicy = base_preset(HS_TUBE_JUICY, 12.0f, 4);
+    juicy.bands = 4;
+    juicy.cross_hz[0] = 200; juicy.cross_hz[1] = 1500; juicy.cross_hz[2] = 6000;
+    for (int b = 0; b < 4; ++b) juicy.band[b] = juicy.band[0];
+    {
+        HsPreset q = juicy;
+        q.stereo = HS_STEREO_MS;
+        HsState st;
+        setup(&st, &q);
+        memcpy(out_ms, in_lr, sizeof(out_ms));
+        run_mono(&st, out_ms, N);
+
+        setup(&st, &juicy);
+        memcpy(out_ab, in_ab, sizeof(out_ab));
+        run_mono(&st, out_ab, N);
+
+        double d = 0.0;
+        for (int i = 0; i < N; ++i) {
+            double el = (double)out_ab[2 * i] + (double)out_ab[2 * i + 1];
+            double er = (double)out_ab[2 * i] - (double)out_ab[2 * i + 1];
+            double dl = fabs((double)out_ms[2 * i] - el);
+            double dr = fabs((double)out_ms[2 * i + 1] - er);
+            if (dl > d) d = dl;
+            if (dr > d) d = dr;
+        }
+        printf("     decomposition (juicy 4-band): max |ms - recombined lr(A,B)| %.3g\n", d);
+        check(d < 1e-4, "ms decomposition equals lr engine on (A,B) recombined");
+
+        /* Nonlinear discriminator: both M and S nonzero through the
+         * saturator, so ms and lr must actually differ. */
+        setup(&st, &juicy);
+        memcpy(out_lr, in_lr, sizeof(out_lr));
+        run_mono(&st, out_lr, N);
+        double dmax = max_diff(out_ms, out_lr, 2 * N);
+        double e_diff = 0.0, e_lr = 0.0;
+        for (int i = 0; i < 2 * N; ++i) {
+            double dd = (double)out_ms[i] - (double)out_lr[i];
+            e_diff += dd * dd;
+            e_lr += (double)out_lr[i] * out_lr[i];
+        }
+        double d_rms = 10.0 * log10((e_diff + 1e-30) / (e_lr + 1e-30));
+        printf("     discriminator (juicy 4-band, drive 12 dB): max |ms-lr| %.3f, "
+               "rms diff %.1f dB rel. lr\n", dmax, d_rms);
+        check(dmax > 0.1 && d_rms > -25.0,
+              "nonlinear ms output differs from lr output");
+    }
+
+    /* Exactness: mono input keeps S at 0 (L == R exactly after the round
+     * trip) and pure-side input keeps M at 0 (L == -R exactly). */
+    {
+        static float buf[2 * N];
+        for (int i = 0; i < N; ++i) {
+            float v = (float)(0.25 * sin(2.0 * M_PI * 1000.0 * i / FS));
+            buf[2 * i] = v;
+            buf[2 * i + 1] = v; /* mono: M = v, S = 0 */
+        }
+        HsPreset q = juicy;
+        q.stereo = HS_STEREO_MS;
+        HsState st;
+        setup(&st, &q);
+        run_mono(&st, buf, N);
+        int neq = 0;
+        for (int i = 0; i < N; ++i)
+            if (buf[2 * i] != buf[2 * i + 1]) neq++;
+        printf("     ms mono input through juicy: %d frames with L != R\n", neq);
+        check(neq == 0, "ms mono input keeps L == R exactly (S stays 0)");
+
+        for (int i = 0; i < N; ++i) {
+            float v = (float)(0.25 * sin(2.0 * M_PI * 1000.0 * i / FS));
+            buf[2 * i] = v;
+            buf[2 * i + 1] = -v; /* pure side: M = 0, S = v */
+        }
+        setup(&st, &q);
+        run_mono(&st, buf, N);
+        neq = 0;
+        for (int i = 0; i < N; ++i)
+            if (buf[2 * i] != -buf[2 * i + 1]) neq++;
+        printf("     ms pure-side input through juicy: %d frames with L != -R\n", neq);
+        check(neq == 0, "ms pure-side input keeps L == -R exactly (M stays 0)");
+    }
+
+    /* Mono path (ch == 1) ignores stereo mode entirely. */
+    {
+        static float a[N], b[N];
+        for (int i = 0; i < N; ++i)
+            a[i] = b[i] = (float)(0.3 * sin(2.0 * M_PI * 1000.0 * i / FS));
+        HsState st;
+        hs_init(&st, FS, 1);
+        hs_apply(&st, &juicy);
+        hs_process(&st, a, N);
+        HsPreset q = juicy;
+        q.stereo = HS_STEREO_MS;
+        hs_init(&st, FS, 1);
+        hs_apply(&st, &q);
+        hs_process(&st, b, N);
+        double d = max_diff(a, b, N);
+        printf("     mono path (ch=1) ms vs lr: max diff %.3g\n", d);
+        check(d == 0.0, "mono path ignores ms (bit-identical)");
+    }
+
+    /* Live switch lr -> ms -> lr through hs_apply_rt (a topology change:
+     * instant re-apply). It must settle back onto the never-switched LR
+     * render with no NaNs; report the adjacent-step size at each switch
+     * against the steady tone's own step. */
+    {
+        enum { TOT = 32768, SW1 = 8192, SW2 = 16384 };
+        static float buf[2 * TOT], ref[2 * TOT];
+        for (int i = 0; i < TOT; ++i) {
+            double a = 0.30 * sin(2.0 * M_PI * 1000.0 * i / FS);
+            double b = 0.20 * sin(2.0 * M_PI * 2500.0 * i / FS + 0.4);
+            buf[2 * i] = ref[2 * i] = (float)(a + b);
+            buf[2 * i + 1] = ref[2 * i + 1] = (float)(a - b);
+        }
+        HsPreset p = base_preset(HS_CLEAN, 0, 1);
+        p.bands = 4;
+        p.cross_hz[0] = 200; p.cross_hz[1] = 1500; p.cross_hz[2] = 6000;
+        for (int b = 0; b < 4; ++b) p.band[b].style = HS_CLEAN;
+        HsState st;
+        setup(&st, &p);
+        run_mono(&st, ref, TOT);
+        setup(&st, &p);
+        hs_process(&st, buf, SW1);
+        HsPreset q = p;
+        q.stereo = HS_STEREO_MS;
+        hs_apply_rt(&st, &q);
+        hs_process(&st, buf + 2 * SW1, SW2 - SW1);
+        hs_apply_rt(&st, &p);
+        hs_process(&st, buf + 2 * SW2, TOT - SW2);
+        int bad = 0;
+        for (int i = 0; i < 2 * TOT; ++i)
+            if (!isfinite(buf[i])) bad++;
+        double pre1 = max_adjacent(buf, SW1 - 1024, 1024);
+        double post1 = max_adjacent(buf, SW1, 1024);
+        double pre2 = max_adjacent(buf, SW2 - 1024, 1024);
+        double post2 = max_adjacent(buf, SW2, 1024);
+        double tail = max_diff(buf + 2 * (TOT - 4096), ref + 2 * (TOT - 4096), 2 * 4096);
+        printf("     live lr->ms step %.4f (steady %.4f), ms->lr step %.4f "
+               "(steady %.4f); settled tail vs fresh lr %.3g\n",
+               post1, pre1, post2, pre2, tail);
+        check(bad == 0 && tail < 1e-4,
+              "live stereo switch lr->ms->lr settles finite");
+        check(post1 < 0.5 && post2 < 0.5,
+              "live stereo switch step stays bounded (<0.5)");
+        check(post1 < 5.0 * pre1 && post2 < 5.0 * pre2,
+              "live stereo switch step within 5x the steady step");
+    }
+}
+
 static void test_latency(void)
 {
     static float a[8192 * 2], b[8192 * 2];
@@ -821,6 +1038,7 @@ static void test_preset_roundtrip(void)
     hs_preset_default(&p);
     p.bands = 2;
     p.slope = 48;
+    p.stereo = HS_STEREO_MS;
     p.cross_hz[0] = 600.0f;
     p.band[0].style = HS_TAPE_WARM;
     p.band[0].drive_db = 14.0f;
@@ -845,6 +1063,7 @@ static void test_preset_roundtrip(void)
     remove(path);
     if (!ok) return;
     check(q.slope == 48, "slope round-trips through preset save/parse");
+    check(q.stereo == HS_STEREO_MS, "stereo round-trips through preset save/parse");
     check(q.band[0].style == HS_TAPE_WARM && fabsf(q.band[0].drive_db - 14.0f) < 0.1f &&
           fabsf(q.band[0].bass_db + 2.0f) < 0.1f, "existing band fields round-trip");
     check(fabsf(q.band[0].feedback - 0.6f) < 0.002f &&
@@ -874,16 +1093,34 @@ static void test_preset_roundtrip(void)
           "old 8-field preset lines parse with fb/dyn off");
     check(ok && old.slope == 24,
           "preset files without slope parse as 24 dB/oct");
+    check(ok && old.stereo == HS_STEREO_LR,
+          "preset files without stereo parse as lr");
     HsPreset bad_slope = old;
     bad_slope.slope = 99;
     hs_preset_clamp(&bad_slope);
     check(bad_slope.slope == 24, "invalid slope clamps to 24 dB/oct");
+    HsPreset bad_stereo = old;
+    bad_stereo.stereo = 99;
+    hs_preset_clamp(&bad_stereo);
+    check(bad_stereo.stereo == HS_STEREO_LR, "invalid stereo clamps to lr");
+    /* an unknown stereo value in the file parses as lr, like slope */
+    f = fopen(path, "w");
+    if (f) {
+        fputs("stereo = sideways\nband = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0\n", f);
+        fclose(f);
+    }
+    HsPreset bogus;
+    ok = hs_preset_parse_file(path, &bogus, err, sizeof(err)) == 0;
+    remove(path);
+    check(ok && bogus.stereo == HS_STEREO_LR,
+          "unknown stereo value parses as lr");
 }
 
 int main(void)
 {
     printf("== crossover\n");   test_crossover();
     printf("== slopes\n");      test_slopes();
+    printf("== mid/side\n");    test_mid_side();
     printf("== latency\n");     test_latency();
     printf("== styles\n");      test_styles();
     printf("== levels\n");      test_levels();

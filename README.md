@@ -21,7 +21,8 @@ bash bin/sat-check          # numeric verification (see below)
 
 ## What it does
 
-Signal path per channel, frame-major:
+Signal path per channel, frame-major (in mid/side stereo mode the channel
+pair is M/S instead of L/R, see **Stereo mode** below):
 
 ```
 split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses)
@@ -78,8 +79,25 @@ split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses)
 - **Mix** uses a fractional delay on the dry band matched to the oversampler's
   exact latency (47 / 54.5 / 58.25 samples at 2× / 4× / 8×), so dry+wet does
   not comb and the level is identical across oversampling factors.
+- **Stereo mode** (`stereo = lr|ms`, CLI `--stereo lr|ms`, default `lr`):
+  in `ms` mode each frame's stereo pair is transformed to
+  `M = (L+R)/2`, `S = (L-R)/2`, the entire per-channel chain above —
+  crossover tree at any slope, per-band shaper/tone/level/mix/dynamics/
+  feedback, solo and output gain — runs on M as channel 0 and S as
+  channel 1 exactly as it runs on L/R, and the processed pair is
+  reconstructed as `L = M' + S'`, `R = M' − S'`. So saturation, dynamics
+  and level act on the mid and the side independently (a hot centre can
+  be driven harder than the sides, or tamed separately): for a clean
+  (linear) preset ms and lr agree to float rounding, while through a
+  saturating band they measurably differ (see Verification). The default
+  `lr` path is bit-identical to the build before this mode existed, mono
+  (`ch == 1`) ignores the setting, and the plugin/GUI metering keeps
+  reporting the real L/R input and output. Switching lr↔ms live is a
+  topology change (instant re-apply through `hs_apply_rt`, like slope:
+  crossover and per-band states are dropped so no stale L/R history
+  rings into the M/S tree) and settles onto the new mode's render.
 
-Not yet (next stages): mid/side, linear-phase options, modulation
+Not yet (next stages): linear-phase options, modulation
 (LFO/EG/EF/matrix). Status: ~21 % of one core for 6 bands at 8× realtime on
 this machine (halfband filtering dominates); dynamics on all 6 bands at 8×
 measured 20.8 → 21.8 % — the `log10f`/`powf` in the detector is small next to
@@ -195,6 +213,7 @@ hurusat-gui --source song.wav --play
 ```
 oversample = 4
 slope = 24
+stereo = lr
 output = 0.0
 cross = 150 600 2500
 band = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0
@@ -206,11 +225,14 @@ The six optional tail fields default to `0 1200 0 -24 5 120` when omitted, so
 older 8-field lines keep loading with feedback and dynamics off.
 `hs_preset_print` always writes all 14 fields. The `slope` line is optional
 too: preset files without it load as 24 dB/oct, and invalid slopes clamp to 24.
+The `stereo` line is optional likewise: files without it (or with an unknown
+value) load as `lr`, `hs_preset_print` always writes it, and the shared-file
+schema is HSU5 (schema 4; HSU4 files migrate with `stereo = lr`).
 
 CLI overrides apply to band 0: `--style --drive --mix --tone b,m,t,p --level
 --feedback --fb-freq --dynamics --dyn-thresh --dyn-att --dyn-rel`,
-plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48 --solo N
---output dB`.
+plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48
+--stereo lr|ms --solo N --output dB`.
 
 ## Verification (`bin/sat-check`)
 
@@ -225,6 +247,22 @@ plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48 --solo N
   dB/oct (2fc–4fc) and 11.7/24.2/47.5 dB/oct (4fc–8fc); 48 dB/oct with
   6 bands at 36 dB drive stays finite (peak 1.73 in the harness), and a live
   `hs_apply_rt` slope switch (24→48→12) settles to unity gain with no NaNs
+- mid/side stereo (`stereo = ms`): clean 4-band ms output equals lr to
+  2.2e-06 max (12/24/48 dB/oct; bound 1e-4 — the chain is linear, so M/S
+  commutes); the decomposition test (L = A+B, R = A−B with A at 1 kHz and
+  B at 2.5 kHz, through a 4-band tube_juicy preset at 12 dB drive) matches
+  the lr engine fed (A, B) and recombined to 5.6e-06 max, proving the
+  per-channel state runs on M/S unchanged; the same saturating signal
+  differs ms vs lr by 0.466 max (rms diff −15.3 dB rel. lr); mono input
+  keeps L == R and pure-side input keeps L == −R exactly through the
+  saturator (0 mismatched frames), and the mono path (ch == 1) ignores
+  ms bit-for-bit; a live `hs_apply_rt` switch lr→ms→lr settles to
+  1.3e-06 of the never-switched lr render with no NaNs (switch steps
+  0.45 / 0.25 vs the steady tone's own 0.104 adjacent step; the smoothing
+  check's stereo case passes with identical instant/smoothed output).
+  The default `stereo = lr` path is bit-identical to the pre-ms build
+  (all harness numbers above unchanged, warm/full raw renders keep
+  their sha256)
 - oversampler impulse delay matches `hs_os_latency()` (0 / 47 / 54.5 / 58.25)
 - dry/wet mix 0.5 level identical across 1×..8× within 0.2 dB
 - THD per style at −12 dBFS, drive 12 dB (tube_clean 6.8 %, tube_juicy 21 %,
@@ -244,9 +282,10 @@ plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48 --solo N
   −50 dBFS by its −18 dB range and leaves −6 dBFS at 0.00 dB; release recovery
   time 136 ms (50 ms) vs 550 ms (200 ms), ratio 4×; attack 1 ms vs 40 ms
   differs by 11.8 dB at 20–50 ms
-- preset round-trip incl. all 6 feedback/dynamics fields and `slope`
-  (48 dB/oct), and old 8-field band lines / slope-less files parse with
-  feedback and dynamics off and slope 24
+- preset round-trip incl. all 6 feedback/dynamics fields, `slope`
+  (48 dB/oct) and `stereo` (ms), and old 8-field band lines /
+  slope-less / stereo-less files parse with feedback and dynamics off,
+  slope 24 and stereo lr (invalid slope/stereo values clamp likewise)
 
 CLI checks cover preset parsing, `--raw`, and an ffmpeg wav→wav round-trip.
 

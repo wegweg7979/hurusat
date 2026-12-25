@@ -144,6 +144,11 @@ void GuiTests::clamping()
     badSlope.slope = 7;
     sat.setRawPreset(badSlope);
     QCOMPARE(sat.rawPreset().slope, 24);
+    // an invalid stereo mode in a raw preset clamps to lr
+    HsPreset badStereo = threeBands();
+    badStereo.stereo = 7;
+    sat.setRawPreset(badStereo);
+    QCOMPARE(sat.rawPreset().stereo, HS_STEREO_LR);
 }
 
 void GuiTests::undoRedo()
@@ -186,6 +191,7 @@ void GuiTests::presetRoundTrip()
     p.band[1].bass_db = -4.5f;
     p.oversample = 8;
     p.slope = 48;
+    p.stereo = HS_STEREO_MS;
     p.output_db = -2.0f;
     sat.setRawPreset(p);
     sat.savePreset("t1");
@@ -196,6 +202,7 @@ void GuiTests::presetRoundTrip()
     QCOMPARE(sat.bandCount(), 3);
     QCOMPARE(sat.oversample(), 8);
     QCOMPARE(sat.rawPreset().slope, 48);
+    QCOMPARE(sat.rawPreset().stereo, HS_STEREO_MS);
     QCOMPARE(sat.rawPreset().band[1].style, (int)HS_AMP_US);
     QVERIFY(qAbs(sat.rawPreset().band[1].drive_db - 22.0f) < 0.05f);
     QVERIFY(qAbs(sat.rawPreset().band[1].bass_db + 4.5f) < 0.05f);
@@ -210,6 +217,7 @@ void GuiTests::sharedRoundTrip()
     p.band[2].mix = 0.4f;
     p.oversample = 4;
     p.slope = 12;
+    p.stereo = HS_STEREO_MS;
     sat.setRawPreset(p);
     sat.setBandValue(0, "drive", 13.0);
     HsShared *sh = sat.shared();
@@ -221,6 +229,7 @@ void GuiTests::sharedRoundTrip()
     QVERIFY(qAbs(got.band[2].mix - 0.4f) < 0.001f);
     QCOMPARE(got.oversample, 4);
     QCOMPARE(got.slope, 12);
+    QCOMPARE(got.stereo, HS_STEREO_MS);
     QVERIFY(qAbs(got.band[0].drive_db - 13.0f) < 0.01f);
     QVERIFY(qAbs(got.cross_hz[0] - 300.0f) < 1.0f);
 }

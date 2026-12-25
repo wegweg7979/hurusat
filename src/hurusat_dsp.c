@@ -393,6 +393,7 @@ static void hs_blend_preset(HsPreset *d, const HsPreset *t, float a)
     d->bands = t->bands;
     d->oversample = t->oversample;
     d->slope = t->slope;
+    d->stereo = t->stereo;
     d->solo = t->solo;
 #undef BL
 }
@@ -400,6 +401,7 @@ static void hs_blend_preset(HsPreset *d, const HsPreset *t, float a)
 static int hs_preset_converged(const HsPreset *d, const HsPreset *t)
 {
     if (d->bands != t->bands || d->slope != t->slope ||
+        d->stereo != t->stereo ||
         d->oversample != t->oversample || d->solo != t->solo)
         return 0;
     if (fabsf(d->output_db - t->output_db) > 1e-4f)
@@ -437,11 +439,12 @@ static void hs_slew_bq(HsBqC *d, const HsBqC *t, float a)
 
 static void hs_control_update(HsState *s)
 {
-    /* Style/bands/oversample/slope/solo are topology: apply instantly.
+    /* Style/bands/oversample/slope/stereo/solo are topology: apply instantly.
      * Everything else blends over ~10 ms and slews tone/crossover/feedback
      * coefficients over ~5 ms. */
     int topo = s->tgt.bands != s->cur.bands ||
                s->tgt.slope != s->cur.slope ||
+               s->tgt.stereo != s->cur.stereo ||
                s->tgt.oversample != s->cur.oversample ||
                s->tgt.solo != s->cur.solo;
     for (int b = 0; b < HS_MAX_BANDS; ++b)
@@ -493,13 +496,20 @@ void hs_apply(HsState *s, const HsPreset *in)
 {
     HsPreset p = *in;
     hs_preset_clamp(&p);
-    if (p.slope != s->cur.slope) {
+    if (p.slope != s->cur.slope || p.stereo != s->cur.stereo) {
         /* Slope is a topology change (section count/sign): drop the old
          * crossover/allpass states so no stale intermediate rings into the
          * new tree. Band shaper/delay states keep running. */
         memset(s->xlp, 0, sizeof(s->xlp));
         memset(s->xhp, 0, sizeof(s->xhp));
         memset(s->ap, 0, sizeof(s->ap));
+    }
+    if (p.stereo != s->cur.stereo) {
+        /* Stereo is a topology change too: every per-channel state's
+         * meaning changes (L/R histories are not M/S histories), so drop
+         * the band states as well rather than ring stale L/R content
+         * into the new tree. */
+        memset(s->bch, 0, sizeof(s->bch));
     }
     s->cur = p;
     int k = 0;
@@ -619,6 +629,11 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
     const int stages = s->os_stages;
     const float out_gain = powf(10.0f, p->output_db / 20.0f);
     const float dc_R = 1.0f - (float)(2.0 * M_PI * 20.0 / (double)s->fs);
+    /* Mid/side (stereo only; mono ignores it): the whole per-channel chain
+     * below runs on M as channel 0 and S as channel 1 exactly as it runs on
+     * L/R, then the pair is reconstructed. Metering stays in the callers,
+     * which read the real L/R before/after this transform. */
+    const int ms = (ch == 2 && p->stereo == HS_STEREO_MS);
 
     /* per-band cached gains */
     float drv[HS_MAX_BANDS], mix[HS_MAX_BANDS], lvl[HS_MAX_BANDS];
@@ -629,9 +644,15 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
     }
 
     for (int n = 0; n < frames; ++n) {
+        float in_ch[HS_MAX_CH], out_ch[HS_MAX_CH];
+        if (ms) {
+            float l = buf[(size_t)n * ch], r = buf[(size_t)n * ch + 1];
+            in_ch[0] = 0.5f * (l + r);
+            in_ch[1] = 0.5f * (l - r);
+        }
         for (int c = 0; c < ch; ++c) {
             float *px = &buf[(size_t)n * ch + c];
-            float x = *px;
+            float x = ms ? in_ch[c] : *px;
             float bs[HS_MAX_BANDS];
             float rem = x;
             for (int sp = 0; sp < nb - 1; ++sp) {
@@ -715,7 +736,12 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
                     bc->fb_sig = bq_tick(&s->fb_c[b], &bc->fb_filt, y);
                 sum += y;
             }
-            *px = sum * out_gain;
+            if (ms) out_ch[c] = sum * out_gain;
+            else *px = sum * out_gain;
+        }
+        if (ms) {
+            buf[(size_t)n * ch] = out_ch[0] + out_ch[1];
+            buf[(size_t)n * ch + 1] = out_ch[0] - out_ch[1];
         }
     }
 }

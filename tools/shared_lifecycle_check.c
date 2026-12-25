@@ -13,11 +13,12 @@
     fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
     fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
 
-/* HsPreset as of HSU3 (before the slope field); HsBandParam is unchanged. */
+/* HsPreset as of HSU4 (before the stereo field); HsBandParam is unchanged. */
 typedef struct {
     int bands;
     float cross_hz[HS_MAX_SPLITS];
     int oversample;
+    int slope;
     float output_db;
     int solo;
     HsBandParam band[HS_MAX_BANDS];
@@ -44,12 +45,13 @@ static int write_legacy(const char *path)
     if (fd < 0) return -1;
     LegacyHs old;
     memset(&old, 0, sizeof(old));
-    old.magic = 0x48535533u; /* HSU3 */
+    old.magic = 0x48535534u; /* HSU4 */
     old.fs = 48000;
-    old.schema = 2;
+    old.schema = 3;
     old.seq = 11;
     old.preset.bands = 2;
     old.preset.oversample = 2;
+    old.preset.slope = 48;
     old.preset.output_db = -3.0f;
     old.preset.solo = -1;
     old.preset.band[0].feedback = 0.37f;
@@ -107,8 +109,9 @@ static int backup_is_legacy(const char *bak)
     ssize_t n = read(fd, &old, sizeof(old));
     close(fd);
     if (n != (ssize_t)sizeof(old)) return 0;
-    return old.magic == 0x48535533u && old.preset.bands == 2
-        && old.preset.oversample == 2 && old.preset.band[0].feedback == 0.37f
+    return old.magic == 0x48535534u && old.preset.bands == 2
+        && old.preset.oversample == 2 && old.preset.slope == 48
+        && old.preset.band[0].feedback == 0.37f
         && old.frames == 555001 && old.in_bins_db[0] == 1.0f;
 }
 
@@ -136,7 +139,8 @@ int main(void)
         CHECK(sh->preset.output_db == -3.0f, "output gain not migrated (%.1f)", sh->preset.output_db);
         CHECK(sh->preset.band[0].feedback == 0.37f, "feedback not migrated (%.2f)", sh->preset.band[0].feedback);
         CHECK(sh->preset.band[1].dyn == 0.4f, "dyn not migrated (%.2f)", sh->preset.band[1].dyn);
-        CHECK(sh->preset.slope == 24, "slope defaults to 24 after migrate (%d)", sh->preset.slope);
+        CHECK(sh->preset.slope == 48, "slope not migrated (%d)", sh->preset.slope);
+        CHECK(sh->preset.stereo == HS_STEREO_LR, "stereo defaults to lr after migrate (%d)", sh->preset.stereo);
         CHECK(sh->seq == 11, "seq not migrated (%u)", sh->seq);
         CHECK(sh->frames == 555001, "frames not migrated (%llu)", sh->frames);
         CHECK(sh->running == 1, "running not migrated (%d)", sh->running);

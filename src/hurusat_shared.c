@@ -10,13 +10,14 @@
 #include <string.h>
 #include <unistd.h>
 
-#define HS_SHARED_MAGIC_LEGACY 0x48535533u /* "HSU3" */
+#define HS_SHARED_MAGIC_LEGACY 0x48535534u /* "HSU4" */
 
-/* HsPreset as of HSU3 (before the slope field); HsBandParam is unchanged. */
+/* HsPreset as of HSU4 (before the stereo field); HsBandParam is unchanged. */
 typedef struct {
     int bands;
     float cross_hz[HS_MAX_SPLITS];
     int oversample;
+    int slope;
     float output_db;
     int solo;
     HsBandParam band[HS_MAX_BANDS];
@@ -58,10 +59,12 @@ static void hs_migrate_legacy(HsShared *sh, const LegacyHsShared *old)
     sh->schema = HS_SCHEMA;
     sh->fs = src.fs;
     sh->seq = src.seq;
-    hs_preset_default(&sh->preset); /* supplies slope = 24 for the old layout */
+    hs_preset_default(&sh->preset); /* supplies stereo = lr for the old layout */
     sh->preset.bands = src.preset.bands;
     memcpy(sh->preset.cross_hz, src.preset.cross_hz, sizeof(sh->preset.cross_hz));
     sh->preset.oversample = src.preset.oversample;
+    sh->preset.slope = src.preset.slope;
+    sh->preset.stereo = HS_STEREO_LR;
     sh->preset.output_db = src.preset.output_db;
     sh->preset.solo = src.preset.solo;
     memcpy(sh->preset.band, src.preset.band, sizeof(sh->preset.band));

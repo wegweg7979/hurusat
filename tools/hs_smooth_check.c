@@ -185,7 +185,15 @@ int main(void)
     g1.output_db = -12.0f;
     fails += !check_case("output 0 -> -12 dB", &g0, &g1, 1, 0.5);
 
-    /* 4. per-band mix crossfade: convergence/finiteness (window is
+    /* 4. stereo lr -> ms: both paths must settle to the same level with
+     * identical pre-step output (topology: instant in both) */
+    HsPreset s0, s1;
+    base_preset(&s0, HS_TUBE_CLEAN);
+    s1 = s0;
+    s1.stereo = HS_STEREO_MS;
+    fails += !check_case("stereo lr -> ms", &s0, &s1, 0, 0.5);
+
+    /* 5. per-band mix crossfade: convergence/finiteness (window is
      * wet/dry dominated, so no absolute max-delta requirement) */
     HsPreset m0, m1;
     base_preset(&m0, HS_TUBE_CLEAN);

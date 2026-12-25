@@ -41,6 +41,21 @@ grep -q '^slope = 24$' "$tmp/slope_bad.txt" \
     || { echo "FAIL: invalid --slope 99 did not clamp to 24:"; cat "$tmp/slope_bad.txt"; exit 1; }
 echo "ok  --slope 12/48 appear in print-config; old files and invalid values give 24"
 
+echo "== mid/side stereo CLI override + default from old preset files"
+./hurusat --print-config --preset warm --stereo ms > "$tmp/stereo_ms.txt"
+grep -q '^stereo = ms$' "$tmp/stereo_ms.txt" \
+    || { echo "FAIL: --stereo ms missing from print-config:"; cat "$tmp/stereo_ms.txt"; exit 1; }
+./hurusat --print-config --preset warm --stereo lr > "$tmp/stereo_lr.txt"
+grep -q '^stereo = lr$' "$tmp/stereo_lr.txt" \
+    || { echo "FAIL: --stereo lr missing from print-config:"; cat "$tmp/stereo_lr.txt"; exit 1; }
+./hurusat --print-config --preset warm > "$tmp/stereo_default.txt"
+grep -q '^stereo = lr$' "$tmp/stereo_default.txt" \
+    || { echo "FAIL: preset without stereo did not default to lr:"; cat "$tmp/stereo_default.txt"; exit 1; }
+./hurusat --print-config --stereo bogus > "$tmp/stereo_bad.txt"
+grep -q '^stereo = lr$' "$tmp/stereo_bad.txt" \
+    || { echo "FAIL: invalid --stereo bogus did not clamp to lr:"; cat "$tmp/stereo_bad.txt"; exit 1; }
+echo "ok  --stereo ms/lr appear in print-config; old files and invalid values give lr"
+
 echo "== CLI raw: preset 'full' adds distortion to a 1 kHz tone"
 python3 - "$tmp" <<'PY'
 import math, sys, array

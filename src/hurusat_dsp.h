@@ -56,11 +56,15 @@ typedef struct {
     float dyn_release_ms; /* 5..2000 */
 } HsBandParam;
 
+#define HS_STEREO_LR 0  /* channels run as L/R (default, existing behaviour) */
+#define HS_STEREO_MS 1  /* channels run as mid/side: M = (L+R)/2, S = (L-R)/2 */
+
 typedef struct {
     int bands;                     /* 1..6 */
     float cross_hz[HS_MAX_SPLITS]; /* split s between band s and s+1 */
     int oversample;                /* 1, 2, 4 or 8 */
     int slope;                     /* crossover slope dB/oct: 12, 24 or 48 */
+    int stereo;                    /* HS_STEREO_LR or HS_STEREO_MS */
     float output_db;               /* -60..+18 */
     int solo;                      /* -1 none, else band index */
     HsBandParam band[HS_MAX_BANDS];
@@ -152,7 +156,7 @@ typedef struct {
 int  hs_init(HsState *s, int fs, int ch);
 void hs_apply(HsState *s, const HsPreset *p);
 /* Same as hs_apply but smooths preset changes: topology (style/bands/oversample/
- * slope/solo/per-band style) applies instantly; other parameters blend over ~10 ms
+ * slope/stereo/solo/per-band style) applies instantly; other parameters blend over ~10 ms
  * and tone/crossover/feedback coefficients slew over ~5 ms. The first call
  * after init applies instantly, matching the CLI/harness. */
 void hs_apply_rt(HsState *s, const HsPreset *p);
