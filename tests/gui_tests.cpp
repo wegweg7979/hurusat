@@ -139,6 +139,11 @@ void GuiTests::clamping()
     QCOMPARE(sat.solo(), 1);
     sat.toggleSolo(1);
     QCOMPARE(sat.solo(), -1);
+    // an invalid slope in a raw preset clamps to the 24 dB/oct default
+    HsPreset badSlope = threeBands();
+    badSlope.slope = 7;
+    sat.setRawPreset(badSlope);
+    QCOMPARE(sat.rawPreset().slope, 24);
 }
 
 void GuiTests::undoRedo()
@@ -180,6 +185,7 @@ void GuiTests::presetRoundTrip()
     p.band[1].drive_db = 22.0f;
     p.band[1].bass_db = -4.5f;
     p.oversample = 8;
+    p.slope = 48;
     p.output_db = -2.0f;
     sat.setRawPreset(p);
     sat.savePreset("t1");
@@ -189,6 +195,7 @@ void GuiTests::presetRoundTrip()
     sat.loadPreset("t1");
     QCOMPARE(sat.bandCount(), 3);
     QCOMPARE(sat.oversample(), 8);
+    QCOMPARE(sat.rawPreset().slope, 48);
     QCOMPARE(sat.rawPreset().band[1].style, (int)HS_AMP_US);
     QVERIFY(qAbs(sat.rawPreset().band[1].drive_db - 22.0f) < 0.05f);
     QVERIFY(qAbs(sat.rawPreset().band[1].bass_db + 4.5f) < 0.05f);
@@ -202,6 +209,7 @@ void GuiTests::sharedRoundTrip()
     p.band[2].style = HS_FOLDBACK;
     p.band[2].mix = 0.4f;
     p.oversample = 4;
+    p.slope = 12;
     sat.setRawPreset(p);
     sat.setBandValue(0, "drive", 13.0);
     HsShared *sh = sat.shared();
@@ -212,6 +220,7 @@ void GuiTests::sharedRoundTrip()
     QCOMPARE(got.band[2].style, (int)HS_FOLDBACK);
     QVERIFY(qAbs(got.band[2].mix - 0.4f) < 0.001f);
     QCOMPARE(got.oversample, 4);
+    QCOMPARE(got.slope, 12);
     QVERIFY(qAbs(got.band[0].drive_db - 13.0f) < 0.01f);
     QVERIFY(qAbs(got.cross_hz[0] - 300.0f) < 1.0f);
 }

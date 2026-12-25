@@ -17,8 +17,8 @@
 
 #define HS_BINS        GLUE_BINS
 #define HS_FFT_N       GLUE_FFT_N
-#define HS_SHARED_MAGIC 0x48535533u /* "HSU3" (schema bumped: bypassed flag) */
-#define HS_SCHEMA       2u
+#define HS_SHARED_MAGIC 0x48535534u /* "HSU4" (schema bumped: HsPreset.slope) */
+#define HS_SCHEMA       3u
 #define HS_SHARED_SIZE  (1u * 1024u * 1024u)
 
 typedef struct {

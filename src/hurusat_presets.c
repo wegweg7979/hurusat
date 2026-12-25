@@ -18,6 +18,7 @@ void hs_preset_default(HsPreset *p)
     memset(p, 0, sizeof(*p));
     p->bands = 1;
     p->oversample = 4;
+    p->slope = 24;
     p->output_db = 0.0f;
     p->solo = -1;
     for (int i = 0; i < HS_MAX_SPLITS; ++i) p->cross_hz[i] = 0.0f;
@@ -52,6 +53,8 @@ void hs_preset_clamp(HsPreset *p)
     if (p->oversample != 1 && p->oversample != 2 && p->oversample != 4 &&
         p->oversample != 8)
         p->oversample = 4;
+    if (p->slope != 12 && p->slope != 24 && p->slope != 48)
+        p->slope = 24;
     p->output_db = clampf(p->output_db, -60.0f, 18.0f);
     if (p->solo < -1 || p->solo >= p->bands) p->solo = -1;
     float prev = 20.0f;
@@ -131,6 +134,8 @@ int hs_preset_parse_file(const char *path, HsPreset *p, char *err, size_t errn)
             }
         } else if (!strcmp(key, "oversample")) {
             p->oversample = atoi(val);
+        } else if (!strcmp(key, "slope")) {
+            p->slope = atoi(val);
         } else if (!strcmp(key, "output")) {
             p->output_db = (float)atof(val);
         } else if (!strcmp(key, "solo")) {
@@ -213,6 +218,8 @@ void hs_preset_print(const HsPreset *p, void (*out)(const char *line, void *ud),
 {
     char line[512];
     snprintf(line, sizeof(line), "oversample = %d", p->oversample);
+    out(line, ud);
+    snprintf(line, sizeof(line), "slope = %d", p->slope);
     out(line, ud);
     snprintf(line, sizeof(line), "output = %.1f", p->output_db);
     out(line, ud);

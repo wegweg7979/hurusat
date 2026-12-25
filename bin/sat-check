@@ -26,6 +26,21 @@ grep -q 'band = .* 0\.600 1800 0\.40 -22\.0 3\.0 90\.0$' "$tmp/fb.txt" \
     || { echo "FAIL: fb/dyn values missing from print-config:"; cat "$tmp/fb.txt"; exit 1; }
 echo "ok  fb/dyn overrides appear in print-config"
 
+echo "== crossover slope CLI override + default from old preset files"
+./hurusat --print-config --preset warm --slope 12 > "$tmp/slope12.txt"
+grep -q '^slope = 12$' "$tmp/slope12.txt" \
+    || { echo "FAIL: --slope 12 missing from print-config:"; cat "$tmp/slope12.txt"; exit 1; }
+./hurusat --print-config --preset warm --slope 48 > "$tmp/slope48.txt"
+grep -q '^slope = 48$' "$tmp/slope48.txt" \
+    || { echo "FAIL: --slope 48 missing from print-config:"; cat "$tmp/slope48.txt"; exit 1; }
+./hurusat --print-config --preset warm > "$tmp/slope_default.txt"
+grep -q '^slope = 24$' "$tmp/slope_default.txt" \
+    || { echo "FAIL: preset without slope did not default to 24:"; cat "$tmp/slope_default.txt"; exit 1; }
+./hurusat --print-config --slope 99 > "$tmp/slope_bad.txt"
+grep -q '^slope = 24$' "$tmp/slope_bad.txt" \
+    || { echo "FAIL: invalid --slope 99 did not clamp to 24:"; cat "$tmp/slope_bad.txt"; exit 1; }
+echo "ok  --slope 12/48 appear in print-config; old files and invalid values give 24"
+
 echo "== CLI raw: preset 'full' adds distortion to a 1 kHz tone"
 python3 - "$tmp" <<'PY'
 import math, sys, array

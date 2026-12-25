@@ -24,18 +24,32 @@ bash bin/sat-check          # numeric verification (see below)
 Signal path per channel, frame-major:
 
 ```
-split (LR4 tree, phase-aligned with LR4 allpasses)
+split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses)
   -> per band: (+ feedback) -> drive gain -> oversampled waveshaper (halfband 95/31-tap)
      -> DC blocker (20 Hz) -> tone stack (bass/mid/treble/presence biquads)
      -> level -> dry/wet mix -> dynamics gain (detector on the band input)
   -> sum -> output gain
 ```
 
-- **Crossover**: Linkwitz-Riley 4th order (24 dB/oct), up to 6 bands. The split
-  tree is combined with the allpass identity `LP4 + HP4 = AP` (one 2nd-order
-  allpass, Q = 1/√2) on every shallower band, so the band sum is
-  magnitude-flat (< 0.01 dB measured) instead of the 1–2 dB tree ripple of a
-  naive LR tree. 6/12/48 dB slopes and linear phase are not implemented yet.
+- **Crossover**: Linkwitz-Riley, up to 6 bands, slope selectable per preset
+  (`slope = 12|24|48`, default 24 dB/oct):
+  - 12 dB/oct (LR2): two identical 1st-order sections per branch
+    (critically damped); the HP branch is inverted, so `LP − HP` is a
+    1st-order allpass, and the alignment allpasses are that same `LP − HP`.
+  - 24 dB/oct (LR4): two identical 2nd-order Butterworth sections
+    (Q = 1/√2) per branch; `LP + HP` is one 2nd-order allpass (Q = 1/√2).
+  - 48 dB/oct (LR8): two cascaded 4th-order Butterworth filters per branch
+    (four biquads, Q = 0.54119610 / 1.30656296, repeated twice);
+    `LP + HP` is a 4th-order allpass (two allpass sections, one per
+    Butterworth pair).
+  The phase-alignment allpasses match each slope's split-sum identity, so
+  the band sum is magnitude-flat at every slope: a 4-band and a 6-band clean
+  preset measure 0.000 dB max deviation (20 Hz–18 kHz) at 12, 24 and 48
+  dB/oct, instead of the 1–2 dB tree ripple of a naive LR tree. The LP branch
+  is −6.02 dB at fc at every slope, and the measured stopband rolloff
+  (solo band 0, fc = 250 Hz) is 10.7 / 23.6 / 48.2 dB/oct over 2fc–4fc and
+  11.7 / 24.2 / 47.5 dB/oct over 4fc–8fc for 12 / 24 / 48 dB/oct.
+  Linear phase is not implemented yet.
 - **Styles** (12): `clean` (identity), `tube_clean`, `tube_juicy`, `tape_warm`,
   `tape_extreme`, `amp_us`, `amp_uk`, `trans_subtle`, `trans_warm`,
   `foldback`, `rectify`, `destroy` (bit crush + sample-rate reduction). Clean-room
@@ -65,7 +79,7 @@ split (LR4 tree, phase-aligned with LR4 allpasses)
   exact latency (47 / 54.5 / 58.25 samples at 2× / 4× / 8×), so dry+wet does
   not comb and the level is identical across oversampling factors.
 
-Not yet (next stages): mid/side, slope and linear-phase options, modulation
+Not yet (next stages): mid/side, linear-phase options, modulation
 (LFO/EG/EF/matrix). Status: ~21 % of one core for 6 bands at 8× realtime on
 this machine (halfband filtering dominates); dynamics on all 6 bands at 8×
 measured 20.8 → 21.8 % — the `log10f`/`powf` in the detector is small next to
@@ -180,6 +194,7 @@ hurusat-gui --source song.wav --play
 
 ```
 oversample = 4
+slope = 24
 output = 0.0
 cross = 150 600 2500
 band = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0
@@ -189,11 +204,13 @@ band = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0
 
 The six optional tail fields default to `0 1200 0 -24 5 120` when omitted, so
 older 8-field lines keep loading with feedback and dynamics off.
-`hs_preset_print` always writes all 14 fields.
+`hs_preset_print` always writes all 14 fields. The `slope` line is optional
+too: preset files without it load as 24 dB/oct, and invalid slopes clamp to 24.
 
 CLI overrides apply to band 0: `--style --drive --mix --tone b,m,t,p --level
 --feedback --fb-freq --dynamics --dyn-thresh --dyn-att --dyn-rel`,
-plus `--bands N --cross f1,f2,.. --oversample N --solo N --output dB`.
+plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48 --solo N
+--output dB`.
 
 ## Verification (`bin/sat-check`)
 
@@ -202,6 +219,12 @@ plus `--bands N --cross f1,f2,.. --oversample N --solo N --output dB`.
 - 4-band crossover sum vs a bin-aligned multi-sine: max deviation 0.000 dB,
   RMS within 0.01 dB; solo band 0 lifts 97 Hz by +11.5 dB and rejects 999 Hz
   by −44 dB
+- crossover slopes 12/24/48 dB/oct: 4-band and 6-band clean sums flat to
+  0.000 dB max deviation (20 Hz–18 kHz, bound 0.05 dB) at every slope; LP
+  −6.02 dB at fc (250 Hz) at every slope, stopband rolloff 10.7/23.6/48.2
+  dB/oct (2fc–4fc) and 11.7/24.2/47.5 dB/oct (4fc–8fc); 48 dB/oct with
+  6 bands at 36 dB drive stays finite (peak 1.73 in the harness), and a live
+  `hs_apply_rt` slope switch (24→48→12) settles to unity gain with no NaNs
 - oversampler impulse delay matches `hs_os_latency()` (0 / 47 / 54.5 / 58.25)
 - dry/wet mix 0.5 level identical across 1×..8× within 0.2 dB
 - THD per style at −12 dBFS, drive 12 dB (tube_clean 6.8 %, tube_juicy 21 %,
@@ -221,8 +244,9 @@ plus `--bands N --cross f1,f2,.. --oversample N --solo N --output dB`.
   −50 dBFS by its −18 dB range and leaves −6 dBFS at 0.00 dB; release recovery
   time 136 ms (50 ms) vs 550 ms (200 ms), ratio 4×; attack 1 ms vs 40 ms
   differs by 11.8 dB at 20–50 ms
-- preset round-trip incl. all 6 feedback/dynamics fields, and old 8-field
-  band lines parse with them off
+- preset round-trip incl. all 6 feedback/dynamics fields and `slope`
+  (48 dB/oct), and old 8-field band lines / slope-less files parse with
+  feedback and dynamics off and slope 24
 
 CLI checks cover preset parsing, `--raw`, and an ffmpeg wav→wav round-trip.
 

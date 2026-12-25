@@ -10,15 +10,27 @@
 #include <string.h>
 #include <unistd.h>
 
-#define HS_SHARED_MAGIC_LEGACY 0x48535532u /* "HSU2" */
+#define HS_SHARED_MAGIC_LEGACY 0x48535533u /* "HSU3" */
+
+/* HsPreset as of HSU3 (before the slope field); HsBandParam is unchanged. */
+typedef struct {
+    int bands;
+    float cross_hz[HS_MAX_SPLITS];
+    int oversample;
+    float output_db;
+    int solo;
+    HsBandParam band[HS_MAX_BANDS];
+} LegacyHsPreset;
 
 typedef struct {
     unsigned int magic;
     int fs;
+    uint32_t schema;
     volatile unsigned int seq;
-    HsPreset preset;
+    LegacyHsPreset preset;
     volatile unsigned int pseq;
     int running;
+    int bypassed;
     unsigned long long frames;
     float in_level_db, out_level_db;
     float in_bins_db[HS_BINS];
@@ -46,10 +58,16 @@ static void hs_migrate_legacy(HsShared *sh, const LegacyHsShared *old)
     sh->schema = HS_SCHEMA;
     sh->fs = src.fs;
     sh->seq = src.seq;
-    sh->preset = src.preset;
+    hs_preset_default(&sh->preset); /* supplies slope = 24 for the old layout */
+    sh->preset.bands = src.preset.bands;
+    memcpy(sh->preset.cross_hz, src.preset.cross_hz, sizeof(sh->preset.cross_hz));
+    sh->preset.oversample = src.preset.oversample;
+    sh->preset.output_db = src.preset.output_db;
+    sh->preset.solo = src.preset.solo;
+    memcpy(sh->preset.band, src.preset.band, sizeof(sh->preset.band));
     sh->pseq = src.pseq;
     sh->running = src.running;
-    sh->bypassed = 0;
+    sh->bypassed = src.bypassed;
     sh->frames = src.frames;
     sh->in_level_db = src.in_level_db;
     sh->out_level_db = src.out_level_db;

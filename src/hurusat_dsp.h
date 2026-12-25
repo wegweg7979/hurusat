@@ -16,6 +16,9 @@ extern "C" {
 #define HS_MAX_BANDS  6
 #define HS_MAX_SPLITS 5   /* bands - 1 */
 #define HS_MAX_CH     2
+#define HS_MAX_XSEC   4   /* LR8: 4 biquad sections per LP/HP split branch */
+#define HS_MAX_APSEC  2   /* LR8 phase-alignment allpass needs 2 sections;
+                           * LR2 (1st-order) and LR4 need 1 */
 
 typedef enum {
     HS_CLEAN = 0,     /* identity: gain staging / crossover tests */
@@ -57,6 +60,7 @@ typedef struct {
     int bands;                     /* 1..6 */
     float cross_hz[HS_MAX_SPLITS]; /* split s between band s and s+1 */
     int oversample;                /* 1, 2, 4 or 8 */
+    int slope;                     /* crossover slope dB/oct: 12, 24 or 48 */
     float output_db;               /* -60..+18 */
     int solo;                      /* -1 none, else band index */
     HsBandParam band[HS_MAX_BANDS];
@@ -114,23 +118,24 @@ typedef struct {
     HsPreset tgt;
     int rt_ready, rt_active;
     HsBqC tone_tgt[HS_MAX_BANDS][4];
-    HsBqC xlp_tgt[HS_MAX_SPLITS][2];
-    HsBqC xhp_tgt[HS_MAX_SPLITS][2];
-    HsBqC ap_tgt[HS_MAX_SPLITS][2];
+    HsBqC xlp_tgt[HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_XSEC];
+    HsBqC xhp_tgt[HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_XSEC];
+    HsBqC ap_tgt[HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_APSEC];
     HsBqC fb_tgt[HS_MAX_BANDS];
     int os_stages;
     double dry_lat;
     HsBqC tone_c[HS_MAX_BANDS][4];
-    /* crossover tree: split s = input to band s (LP) + rest (HP) */
-    HsBqC xlp_c[HS_MAX_SPLITS][2];
-    HsBqC xhp_c[HS_MAX_SPLITS][2];
-    HsBqSf xlp[HS_MAX_SPLITS][2][2];
-    HsBqSf xhp[HS_MAX_SPLITS][2][2];
-    /* LR4 split allpass (LP+HP), used to phase-align shallower bands:
-     * band k passes through A_j for every deeper split j > k so all bands
-     * sum to a flat-magnitude allpass. */
-    HsBqC ap_c[HS_MAX_SPLITS][2];
-    HsBqSf ap[HS_MAX_BANDS][HS_MAX_SPLITS][2];
+    /* crossover tree: split s = input to band s (LP) + rest (HP).
+     * Sections beyond the current slope's count stay identity/unused. */
+    HsBqC xlp_c[HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_XSEC];
+    HsBqC xhp_c[HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_XSEC];
+    HsBqSf xlp[HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_XSEC];
+    HsBqSf xhp[HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_XSEC];
+    /* Split-sum allpass (LR2: LP-HP, LR4/LR8: LP+HP), used to phase-align
+     * shallower bands: band k passes through A_j for every deeper split
+     * j > k so all bands sum to a flat-magnitude allpass. */
+    HsBqC ap_c[HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_APSEC];
+    HsBqSf ap[HS_MAX_BANDS][HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_APSEC];
     /* per-band feedback filter + dynamics detector constants */
     HsBqC fb_c[HS_MAX_BANDS];
     int   dyn_dir[HS_MAX_BANDS];       /* -1 gate, 0 off, +1 compress */
@@ -147,7 +152,7 @@ typedef struct {
 int  hs_init(HsState *s, int fs, int ch);
 void hs_apply(HsState *s, const HsPreset *p);
 /* Same as hs_apply but smooths preset changes: topology (style/bands/oversample/
- * solo/per-band style) applies instantly; other parameters blend over ~10 ms
+ * slope/solo/per-band style) applies instantly; other parameters blend over ~10 ms
  * and tone/crossover/feedback coefficients slew over ~5 ms. The first call
  * after init applies instantly, matching the CLI/harness. */
 void hs_apply_rt(HsState *s, const HsPreset *p);

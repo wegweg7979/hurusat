@@ -150,8 +150,10 @@ static void bq_shelf(HsBqC *c, double fc, double q, double gain_db, int fs, int 
     bq_norm(c, b0, b1, b2, a0, a1, a2);
 }
 
-/* LR4 split sum identity (verified against closed form): LP4 + HP4 equals a
- * single 2nd-order allpass biquad at fc with Q = 1/sqrt2, not two cascaded. */
+/* Linkwitz-Riley split-sum allpass section at fc with Q = q (verified
+ * against closed form): for LR4 a single Q = 1/sqrt2 section, because the
+ * (1+s^4) numerator cancels one of the two identical Butterworth sections;
+ * for LR8 one such section per 4th-order Butterworth pair (2 total). */
 static void bq_lr_allpass(HsBqC *c, double fc, double q, int fs)
 {
     double f = clampd(fc, 10.0, 0.45 * fs);
@@ -159,6 +161,32 @@ static void bq_lr_allpass(HsBqC *c, double fc, double q, int fs)
     double cs = cos(w0), sn = sin(w0);
     double alpha = sn / (2.0 * q);
     bq_norm(c, 1 - alpha, -2 * cs, 1 + alpha, 1 + alpha, -2 * cs, 1 - alpha);
+}
+
+/* 1st-order sections for LR2 (two identical cascaded per branch, critically
+ * damped), stored as degenerate biquads (b2 = a2 = 0). K = tan(pi*fc/fs) is
+ * the bilinear-transform constant for the prewarped corner. */
+static void bq_lp1(HsBqC *c, double fc, int fs)
+{
+    double f = clampd(fc, 10.0, 0.45 * fs);
+    double K = tan(M_PI * f / (double)fs);
+    bq_norm(c, K, K, 0.0, K + 1.0, K - 1.0, 0.0);
+}
+
+static void bq_hp1(HsBqC *c, double fc, int fs)
+{
+    double f = clampd(fc, 10.0, 0.45 * fs);
+    double K = tan(M_PI * f / (double)fs);
+    bq_norm(c, 1.0, -1.0, 0.0, K + 1.0, K - 1.0, 0.0);
+}
+
+/* LR2 split-sum identity: LP2 - HP2 is this 1st-order allpass (analog
+ * (1-s)/(1+s); the (1-s^2) numerator cancels one cascaded section). */
+static void bq_ap1(HsBqC *c, double fc, int fs)
+{
+    double f = clampd(fc, 10.0, 0.45 * fs);
+    double K = tan(M_PI * f / (double)fs);
+    bq_norm(c, K - 1.0, K + 1.0, 0.0, K + 1.0, K - 1.0, 0.0);
 }
 
 static void bq_bell(HsBqC *c, double fc, double q, double gain_db, int fs)
@@ -221,6 +249,13 @@ static inline float bq_tick(const HsBqC *c, HsBqSf *s, float x)
     return (float)y;
 }
 
+/* Biquad sections per LP/HP branch and per alignment allpass, by slope:
+ * 12 dB/oct LR2 = 2x 1st-order, AP = 1x 1st-order; 24 dB/oct LR4 = 2x 2nd-order
+ * Butterworth, AP = 1x 2nd-order; 48 dB/oct LR8 = 2x cascaded 4th-order
+ * Butterworth (4 sections), AP = 2 sections (one per Butterworth pair). */
+static int hs_xsec_count(int slope) { return slope == 48 ? 4 : 2; }
+static int hs_apsec_count(int slope) { return slope == 48 ? 2 : 1; }
+
 /* ---- lifecycle ---------------------------------------------------------- */
 
 static void state_zero(HsState *s)
@@ -259,18 +294,49 @@ double hs_os_latency(int os)
 
 static void hs_design_filters(HsState *s, const HsPreset *p,
                               HsBqC tone[HS_MAX_BANDS][4],
-                              HsBqC xlp[HS_MAX_SPLITS][2],
-                              HsBqC xhp[HS_MAX_SPLITS][2],
-                              HsBqC ap[HS_MAX_SPLITS][2],
+                              HsBqC xlp[HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_XSEC],
+                              HsBqC xhp[HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_XSEC],
+                              HsBqC ap[HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_APSEC],
                               HsBqC fb[HS_MAX_BANDS])
 {
     for (int sp = 0; sp < HS_MAX_SPLITS; ++sp) {
         double fc = p->cross_hz[sp];
-        for (int c = 0; c < 2; ++c) {
-            /* LR4 = two identical 2nd-order Butterworth sections */
-            bq_lp(&xlp[sp][c], fc, 0.7071067811865476, s->fs);
-            bq_hp(&xhp[sp][c], fc, 0.7071067811865476, s->fs);
-            bq_lr_allpass(&ap[sp][c], fc, 0.7071067811865476, s->fs);
+        for (int c = 0; c < HS_MAX_CH; ++c) {
+            for (int sec = 0; sec < HS_MAX_XSEC; ++sec) {
+                bq_identity(&xlp[sp][c][sec]);
+                bq_identity(&xhp[sp][c][sec]);
+            }
+            for (int sec = 0; sec < HS_MAX_APSEC; ++sec)
+                bq_identity(&ap[sp][c][sec]);
+            if (p->slope == 12) {
+                /* LR2 = two identical 1st-order sections per branch; the
+                 * alignment allpass is LP2 - HP2 (see hs_process_chunk). */
+                for (int sec = 0; sec < 2; ++sec) {
+                    bq_lp1(&xlp[sp][c][sec], fc, s->fs);
+                    bq_hp1(&xhp[sp][c][sec], fc, s->fs);
+                }
+                bq_ap1(&ap[sp][c][0], fc, s->fs);
+            } else if (p->slope == 48) {
+                /* LR8 = two cascaded 4th-order Butterworth filters; a 4th-order
+                 * Butterworth is 2 biquads (Q below), repeated twice. */
+                static const double qs[4] = { 0.541196100146197,
+                                              1.306562964876376,
+                                              0.541196100146197,
+                                              1.306562964876376 };
+                for (int sec = 0; sec < 4; ++sec) {
+                    bq_lp(&xlp[sp][c][sec], fc, qs[sec], s->fs);
+                    bq_hp(&xhp[sp][c][sec], fc, qs[sec], s->fs);
+                }
+                bq_lr_allpass(&ap[sp][c][0], fc, qs[0], s->fs);
+                bq_lr_allpass(&ap[sp][c][1], fc, qs[1], s->fs);
+            } else { /* 24 dB/oct (default): LR4 = two identical 2nd-order
+                      * Butterworth sections */
+                for (int sec = 0; sec < 2; ++sec) {
+                    bq_lp(&xlp[sp][c][sec], fc, 0.7071067811865476, s->fs);
+                    bq_hp(&xhp[sp][c][sec], fc, 0.7071067811865476, s->fs);
+                }
+                bq_lr_allpass(&ap[sp][c][0], fc, 0.7071067811865476, s->fs);
+            }
         }
     }
     for (int b = 0; b < HS_MAX_BANDS; ++b) {
@@ -326,13 +392,14 @@ static void hs_blend_preset(HsPreset *d, const HsPreset *t, float a)
     }
     d->bands = t->bands;
     d->oversample = t->oversample;
+    d->slope = t->slope;
     d->solo = t->solo;
 #undef BL
 }
 
 static int hs_preset_converged(const HsPreset *d, const HsPreset *t)
 {
-    if (d->bands != t->bands ||
+    if (d->bands != t->bands || d->slope != t->slope ||
         d->oversample != t->oversample || d->solo != t->solo)
         return 0;
     if (fabsf(d->output_db - t->output_db) > 1e-4f)
@@ -370,10 +437,11 @@ static void hs_slew_bq(HsBqC *d, const HsBqC *t, float a)
 
 static void hs_control_update(HsState *s)
 {
-    /* Style/bands/oversample/solo are topology: apply instantly. Everything
-     * else blends over ~10 ms and slews tone/crossover/feedback coefficients
-     * over ~5 ms. */
+    /* Style/bands/oversample/slope/solo are topology: apply instantly.
+     * Everything else blends over ~10 ms and slews tone/crossover/feedback
+     * coefficients over ~5 ms. */
     int topo = s->tgt.bands != s->cur.bands ||
+               s->tgt.slope != s->cur.slope ||
                s->tgt.oversample != s->cur.oversample ||
                s->tgt.solo != s->cur.solo;
     for (int b = 0; b < HS_MAX_BANDS; ++b)
@@ -393,10 +461,13 @@ static void hs_control_update(HsState *s)
         hs_slew_bq(&s->fb_c[b], &s->fb_tgt[b], ac);
     }
     for (int sp = 0; sp < HS_MAX_SPLITS; ++sp)
-        for (int c = 0; c < 2; ++c) {
-            hs_slew_bq(&s->xlp_c[sp][c], &s->xlp_tgt[sp][c], ac);
-            hs_slew_bq(&s->xhp_c[sp][c], &s->xhp_tgt[sp][c], ac);
-            hs_slew_bq(&s->ap_c[sp][c], &s->ap_tgt[sp][c], ac);
+        for (int c = 0; c < HS_MAX_CH; ++c) {
+            for (int sec = 0; sec < HS_MAX_XSEC; ++sec) {
+                hs_slew_bq(&s->xlp_c[sp][c][sec], &s->xlp_tgt[sp][c][sec], ac);
+                hs_slew_bq(&s->xhp_c[sp][c][sec], &s->xhp_tgt[sp][c][sec], ac);
+            }
+            for (int sec = 0; sec < HS_MAX_APSEC; ++sec)
+                hs_slew_bq(&s->ap_c[sp][c][sec], &s->ap_tgt[sp][c][sec], ac);
         }
 
     if (hs_preset_converged(&s->cur, &s->tgt)) {
@@ -405,10 +476,13 @@ static void hs_control_update(HsState *s)
             s->fb_c[b] = s->fb_tgt[b];
         }
         for (int sp = 0; sp < HS_MAX_SPLITS; ++sp)
-            for (int c = 0; c < 2; ++c) {
-                s->xlp_c[sp][c] = s->xlp_tgt[sp][c];
-                s->xhp_c[sp][c] = s->xhp_tgt[sp][c];
-                s->ap_c[sp][c] = s->ap_tgt[sp][c];
+            for (int c = 0; c < HS_MAX_CH; ++c) {
+                for (int sec = 0; sec < HS_MAX_XSEC; ++sec) {
+                    s->xlp_c[sp][c][sec] = s->xlp_tgt[sp][c][sec];
+                    s->xhp_c[sp][c][sec] = s->xhp_tgt[sp][c][sec];
+                }
+                for (int sec = 0; sec < HS_MAX_APSEC; ++sec)
+                    s->ap_c[sp][c][sec] = s->ap_tgt[sp][c][sec];
             }
         s->cur = s->tgt;
         s->rt_active = 0;
@@ -419,6 +493,14 @@ void hs_apply(HsState *s, const HsPreset *in)
 {
     HsPreset p = *in;
     hs_preset_clamp(&p);
+    if (p.slope != s->cur.slope) {
+        /* Slope is a topology change (section count/sign): drop the old
+         * crossover/allpass states so no stale intermediate rings into the
+         * new tree. Band shaper/delay states keep running. */
+        memset(s->xlp, 0, sizeof(s->xlp));
+        memset(s->xhp, 0, sizeof(s->xhp));
+        memset(s->ap, 0, sizeof(s->ap));
+    }
     s->cur = p;
     int k = 0;
     while ((1 << k) < p.oversample) k++;
@@ -532,6 +614,8 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
     const HsPreset *p = &s->cur;
     const int ch = s->ch;
     const int nb = p->bands;
+    const int xsec = hs_xsec_count(p->slope);
+    const int apsec = hs_apsec_count(p->slope);
     const int stages = s->os_stages;
     const float out_gain = powf(10.0f, p->output_db / 20.0f);
     const float dc_R = 1.0f - (float)(2.0 * M_PI * 20.0 / (double)s->fs);
@@ -552,21 +636,26 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
             float rem = x;
             for (int sp = 0; sp < nb - 1; ++sp) {
                 float lp = rem, hp = rem;
-                for (int sec = 0; sec < 2; ++sec) {
-                    lp = bq_tick(&s->xlp_c[sp][c], &s->xlp[sp][c][sec], lp);
-                    hp = bq_tick(&s->xhp_c[sp][c], &s->xhp[sp][c][sec], hp);
+                for (int sec = 0; sec < xsec; ++sec) {
+                    lp = bq_tick(&s->xlp_c[sp][c][sec], &s->xlp[sp][c][sec], lp);
+                    hp = bq_tick(&s->xhp_c[sp][c][sec], &s->xhp[sp][c][sec], hp);
                 }
                 bs[sp] = lp;
-                rem = hp;
+                /* LR2 convention: the HP branch is inverted, so LP-HP (not
+                 * LP+HP) is the allpass; the alternating signs this puts on
+                 * deeper bands are exactly what the alignment allpasses
+                 * below (also LP-HP for this slope) cancel into a flat sum. */
+                rem = (p->slope == 12) ? -hp : hp;
             }
             bs[nb - 1] = rem;
 
-            /* phase-align shallower bands: band k goes through the LR4
+            /* phase-align shallower bands: band k goes through the split-sum
              * allpass of every deeper split j > k */
             for (int k = 0; k < nb - 1; ++k) {
                 float y = bs[k];
                 for (int j = k + 1; j < nb - 1; ++j)
-                    y = bq_tick(&s->ap_c[j][c], &s->ap[k][j][c], y);
+                    for (int sec = 0; sec < apsec; ++sec)
+                        y = bq_tick(&s->ap_c[j][c][sec], &s->ap[k][j][c][sec], y);
                 bs[k] = y;
             }
 

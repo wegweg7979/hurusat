@@ -13,6 +13,7 @@
  *   --bands N   --style NAME   --drive DB   --mix 0..1
  *   --tone bass,mid,treble,presence (dB)
  *   --level DB  --output DB  --cross "f1,f2,.."  --oversample 1|2|4|8
+ *   --slope 12|24|48 (crossover slope dB/oct)
  *   --solo N    --rate HZ
  *   --feedback 0..0.95  --fb-freq HZ  --dynamics -1..1
  *   --dyn-thresh DB  --dyn-att MS  --dyn-rel MS
@@ -44,6 +45,7 @@ static void usage(FILE *out)
         "  --output DB        output gain (dB)\n"
         "  --cross f1,f2,..   crossover frequencies between bands\n"
         "  --oversample N     1, 2, 4 or 8\n"
+        "  --slope N          crossover slope 12, 24 or 48 dB/oct (default 24)\n"
         "  --solo N           solo band N (-1 none)\n"
         "  --rate HZ          sample rate for --raw / decode (default 48000)\n"
         "  --raw              raw f32le stereo on stdin -> stdout\n"
@@ -308,6 +310,8 @@ int main(int argc, char *argv[])
             for (int k = 0; k < n; ++k) p.cross_hz[k] = c[k];
         } else if (!strcmp(argv[i], "--oversample") && i + 1 < argc) {
             p.oversample = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--slope") && i + 1 < argc) {
+            p.slope = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--rate") && i + 1 < argc) {
             fs = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--raw")) raw = 1;

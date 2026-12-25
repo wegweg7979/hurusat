@@ -13,13 +13,25 @@
     fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
     fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
 
+/* HsPreset as of HSU3 (before the slope field); HsBandParam is unchanged. */
+typedef struct {
+    int bands;
+    float cross_hz[HS_MAX_SPLITS];
+    int oversample;
+    float output_db;
+    int solo;
+    HsBandParam band[HS_MAX_BANDS];
+} LegacyHsPreset;
+
 typedef struct {
     unsigned int magic;
     int fs;
+    uint32_t schema;
     volatile unsigned int seq;
-    HsPreset preset;
+    LegacyHsPreset preset;
     volatile unsigned int pseq;
     int running;
+    int bypassed;
     unsigned long long frames;
     float in_level_db, out_level_db;
     float in_bins_db[HS_BINS];
@@ -32,10 +44,10 @@ static int write_legacy(const char *path)
     if (fd < 0) return -1;
     LegacyHs old;
     memset(&old, 0, sizeof(old));
-    old.magic = 0x48535532u; /* HSU2 */
+    old.magic = 0x48535533u; /* HSU3 */
     old.fs = 48000;
+    old.schema = 2;
     old.seq = 11;
-    hs_preset_default(&old.preset);
     old.preset.bands = 2;
     old.preset.oversample = 2;
     old.preset.output_db = -3.0f;
@@ -44,6 +56,7 @@ static int write_legacy(const char *path)
     old.preset.band[1].dyn = 0.4f;
     old.pseq = 5;
     old.running = 1;
+    old.bypassed = 1;
     old.frames = 555001;
     old.in_level_db = -10.0f;
     old.out_level_db = -14.0f;
@@ -94,7 +107,7 @@ static int backup_is_legacy(const char *bak)
     ssize_t n = read(fd, &old, sizeof(old));
     close(fd);
     if (n != (ssize_t)sizeof(old)) return 0;
-    return old.magic == 0x48535532u && old.preset.bands == 2
+    return old.magic == 0x48535533u && old.preset.bands == 2
         && old.preset.oversample == 2 && old.preset.band[0].feedback == 0.37f
         && old.frames == 555001 && old.in_bins_db[0] == 1.0f;
 }
@@ -123,10 +136,11 @@ int main(void)
         CHECK(sh->preset.output_db == -3.0f, "output gain not migrated (%.1f)", sh->preset.output_db);
         CHECK(sh->preset.band[0].feedback == 0.37f, "feedback not migrated (%.2f)", sh->preset.band[0].feedback);
         CHECK(sh->preset.band[1].dyn == 0.4f, "dyn not migrated (%.2f)", sh->preset.band[1].dyn);
+        CHECK(sh->preset.slope == 24, "slope defaults to 24 after migrate (%d)", sh->preset.slope);
         CHECK(sh->seq == 11, "seq not migrated (%u)", sh->seq);
         CHECK(sh->frames == 555001, "frames not migrated (%llu)", sh->frames);
         CHECK(sh->running == 1, "running not migrated (%d)", sh->running);
-        CHECK(sh->bypassed == 0, "bypassed should start 0 (%d)", sh->bypassed);
+        CHECK(sh->bypassed == 1, "bypassed not migrated (%d)", sh->bypassed);
         CHECK(sh->in_bins_db[0] == 1.0f, "bins not migrated");
         printf("ok  legacy schema migrated in place (preset/bins/frames kept)\n");
         hs_shared_close(sh);

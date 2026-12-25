@@ -230,6 +230,163 @@ static void test_crossover(void)
           "solo band 0 lifts lows and rejects mids");
 }
 
+/* Gain (dB, left channel, settled tail) of a solo-band-0 clean preset at f. */
+static double solo_gain_db(const HsPreset *p, double f)
+{
+    HsState st;
+    setup(&st, p);
+    static float buf[FFT_N * 2];
+    make_sine(buf, FFT_N, f, -12.0);
+    run_mono(&st, buf, FFT_N);
+    double e = 0.0;
+    const int from = 4096;
+    for (int i = from; i < FFT_N; ++i) e += (double)buf[2 * i] * buf[2 * i];
+    e /= (double)(FFT_N - from);
+    return 10.0 * log10(e + 1e-30) - (-12.0 - 3.0102999566);
+}
+
+static void test_slopes(void)
+{
+    /* Band-sum flatness per slope: same wideband multi-sine probe as the
+     * crossover test, extended to ~18 kHz, for 4- and 6-band clean presets. */
+    enum { LEAD = 4096, TOT = LEAD + FFT_N, KMAX = 6144 };
+    static float in[2 * TOT], out[2 * TOT];
+    for (int i = 0; i < TOT; ++i) in[2 * i] = in[2 * i + 1] = 0.0f;
+    for (int k = 8; k <= KMAX; k += 7) {
+        double f = (double)k * FS / FFT_N;
+        double ph = 0.3 * k;
+        for (int i = 0; i < TOT; ++i)
+            in[2 * i] += (float)(0.01 * sin(2.0 * M_PI * f * i / FS + ph));
+    }
+    for (int i = 0; i < TOT; ++i) in[2 * i + 1] = in[2 * i];
+    float mi[FFT_N / 2];
+    spectrum(in + 2 * LEAD, FFT_N, mi);
+
+    static const int slopes[3] = { 12, 24, 48 };
+    static const float cross4[3] = { 200, 1500, 6000 };
+    static const float cross6[5] = { 150, 600, 2500, 7000, 12000 };
+    for (int si = 0; si < 3; ++si) {
+        for (int cfg = 0; cfg < 2; ++cfg) {
+            HsPreset p = base_preset(HS_CLEAN, 0, 1);
+            p.slope = slopes[si];
+            p.bands = cfg ? 6 : 4;
+            for (int s = 0; s < p.bands - 1; ++s)
+                p.cross_hz[s] = cfg ? cross6[s] : cross4[s];
+            for (int b = 0; b < p.bands; ++b) p.band[b].style = HS_CLEAN;
+            HsState st;
+            setup(&st, &p);
+            memcpy(out, in, sizeof(out));
+            run_mono(&st, out, TOT);
+            float mo[FFT_N / 2];
+            spectrum(out + 2 * LEAD, FFT_N, mo);
+            double worst = 0.0;
+            int worst_bin = 0;
+            for (int k = 8; k <= KMAX; k += 7) {
+                double d = fabs((double)mo[k] - mi[k]);
+                if (d > worst) { worst = d; worst_bin = k; }
+            }
+            printf("     slope %2d, %d-band clean sum: max |dB| %.3f at %.0f Hz\n",
+                   slopes[si], p.bands, worst, worst_bin * (double)FS / FFT_N);
+            char what[96];
+            snprintf(what, sizeof(what),
+                     "%d dB/oct %d-band band sum flat (<=0.05 dB, 20 Hz-18 kHz)",
+                     slopes[si], p.bands);
+            check(worst <= 0.05, what);
+        }
+    }
+
+    /* LP branch magnitude: -6 dB at fc and the per-octave stopband rolloff,
+     * measured on solo band 0 of a 2-band clean preset (fc = 250 Hz). */
+    for (int si = 0; si < 3; ++si) {
+        HsPreset p = base_preset(HS_CLEAN, 0, 1);
+        p.slope = slopes[si];
+        p.bands = 2;
+        p.cross_hz[0] = 250.0f;
+        p.solo = 0;
+        double g1 = solo_gain_db(&p, 250.0);
+        double g2 = solo_gain_db(&p, 500.0);
+        double g4 = solo_gain_db(&p, 1000.0);
+        double g8 = solo_gain_db(&p, 2000.0);
+        double oct1 = g2 - g4, oct2 = g4 - g8;
+        printf("     slope %2d LP (fc=250): %+.2f dB @fc, %+.2f @2fc, %+.2f @4fc, "
+               "%+.2f @8fc; rolloff %.2f dB/oct (2-4fc), %.2f dB/oct (4-8fc)\n",
+               slopes[si], g1, g2, g4, g8, oct1, oct2);
+        char what[96];
+        snprintf(what, sizeof(what), "%d dB/oct LP is -6 dB at fc (+/-0.5 dB)",
+                 slopes[si]);
+        check(fabs(g1 + 6.0) <= 0.5, what);
+        snprintf(what, sizeof(what),
+                 "%d dB/oct LP rolloff 2-8fc within 3 dB/oct of nominal",
+                 slopes[si]);
+        check(fabs(oct1 - slopes[si]) <= 3.0 && fabs(oct2 - slopes[si]) <= 3.0,
+              what);
+    }
+
+    /* 48 dB/oct, 6 bands, extreme drive: finite and bounded. */
+    {
+        int bad = 0;
+        double worst = 0;
+        static const int styles[3] = { HS_TUBE_JUICY, HS_AMP_UK, HS_DESTROY };
+        for (int si = 0; si < 3; ++si) {
+            HsPreset p = base_preset(styles[si], 36.0f, 8);
+            p.slope = 48;
+            p.bands = 6;
+            for (int s = 0; s < 5; ++s) p.cross_hz[s] = cross6[s];
+            for (int b = 0; b < 6; ++b) { p.band[b] = p.band[0]; p.band[b].style = styles[si]; }
+            HsState st;
+            setup(&st, &p);
+            float buf[2 * 2048];
+            srand(99 + si);
+            for (int i = 0; i < 2048; ++i) {
+                float v = ((float)rand() / RAND_MAX * 2.0f - 1.0f) * 1.5f;
+                buf[2 * i] = v;
+                buf[2 * i + 1] = -v;
+            }
+            hs_process(&st, buf, 2048);
+            for (int i = 0; i < 4096; ++i) {
+                if (!(buf[i] == buf[i]) || fabsf(buf[i]) > 50.0f) bad++;
+                if (fabsf(buf[i]) > worst) worst = fabsf(buf[i]);
+            }
+        }
+        printf("     slope 48, 6 bands, drive 36 dB, noise +-1.5: peak %.2f\n", worst);
+        check(bad == 0, "48 dB/oct 6-band extreme drive finite and bounded");
+    }
+
+    /* Live slope switch via hs_apply_rt: settles to a flat clean sum with
+     * no NaNs and unity gain, in both directions. */
+    {
+        HsPreset p = base_preset(HS_CLEAN, 0, 1);
+        p.bands = 4;
+        for (int s = 0; s < 3; ++s) p.cross_hz[s] = cross4[s];
+        for (int b = 0; b < p.bands; ++b) p.band[b].style = HS_CLEAN;
+        HsState st;
+        setup(&st, &p);
+        static float buf[FFT_N * 2];
+        int bad = 0;
+        static const int seq[2] = { 48, 12 };
+        for (int si = 0; si < 2; ++si) {
+            make_sine(buf, FFT_N, 1000.0, -12.0);
+            run_mono(&st, buf, 4096); /* drain the old tree at the old slope */
+            HsPreset q = p;
+            q.slope = seq[si];
+            hs_apply_rt(&st, &q);
+            make_sine(buf, FFT_N, 1000.0, -12.0);
+            run_mono(&st, buf, FFT_N);
+            for (int i = 0; i < FFT_N * 2; ++i)
+                if (!isfinite(buf[i])) bad++;
+            double e = 0.0;
+            for (int i = FFT_N / 2; i < FFT_N; ++i) e += (double)buf[2 * i] * buf[2 * i];
+            e /= (double)(FFT_N / 2);
+            double gain = 10.0 * log10(e + 1e-30) - (-12.0 - 3.0102999566);
+            printf("     live switch to slope %d: settled 1 kHz gain %+.3f dB\n",
+                   seq[si], gain);
+            check(bad == 0 && fabs(gain) < 0.05,
+                  "live slope switch settles flat and finite");
+            p = q; /* next switch starts from this slope */
+        }
+    }
+}
+
 static void test_latency(void)
 {
     static float a[8192 * 2], b[8192 * 2];
@@ -663,6 +820,7 @@ static void test_preset_roundtrip(void)
     HsPreset p;
     hs_preset_default(&p);
     p.bands = 2;
+    p.slope = 48;
     p.cross_hz[0] = 600.0f;
     p.band[0].style = HS_TAPE_WARM;
     p.band[0].drive_db = 14.0f;
@@ -686,6 +844,7 @@ static void test_preset_roundtrip(void)
     check(ok, "preset parse with fb/dyn fields");
     remove(path);
     if (!ok) return;
+    check(q.slope == 48, "slope round-trips through preset save/parse");
     check(q.band[0].style == HS_TAPE_WARM && fabsf(q.band[0].drive_db - 14.0f) < 0.1f &&
           fabsf(q.band[0].bass_db + 2.0f) < 0.1f, "existing band fields round-trip");
     check(fabsf(q.band[0].feedback - 0.6f) < 0.002f &&
@@ -713,11 +872,18 @@ static void test_preset_roundtrip(void)
           old.band[0].feedback == 0.0f && old.band[0].dyn == 0.0f &&
           fabsf(old.band[0].fb_freq_hz - 1200.0f) < 0.5f,
           "old 8-field preset lines parse with fb/dyn off");
+    check(ok && old.slope == 24,
+          "preset files without slope parse as 24 dB/oct");
+    HsPreset bad_slope = old;
+    bad_slope.slope = 99;
+    hs_preset_clamp(&bad_slope);
+    check(bad_slope.slope == 24, "invalid slope clamps to 24 dB/oct");
 }
 
 int main(void)
 {
     printf("== crossover\n");   test_crossover();
+    printf("== slopes\n");      test_slopes();
     printf("== latency\n");     test_latency();
     printf("== styles\n");      test_styles();
     printf("== levels\n");      test_levels();
