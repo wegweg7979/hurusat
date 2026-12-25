@@ -43,6 +43,7 @@ static void base_preset(HsPreset *p, HsStyle style)
         bp->dyn_thresh_db = -24.0f;
         bp->dyn_attack_ms = 5.0f;
         bp->dyn_release_ms = 120.0f;
+        bp->lfo = 0.0f;
     }
 }
 
@@ -201,6 +202,23 @@ int main(void)
     m0.band[0].mix = 1.0f;
     m1.band[0].mix = 0.5f;
     fails += !check_case("band 0 mix 1.0 -> 0.5", &m0, &m1, 0, 0.5);
+
+    /* 6. live LFO amount removal: at the step (16384 samples in, 2 Hz sine
+     * at phase 0.683 -> lfo_value -0.91) the modulated drive sits near
+     * 12 - 11 = 1 dB, so dropping the amount to 0 jumps it straight back
+     * to 12 dB instantly, while the blended path slews the amount (and
+     * with it the effective drive) to 0 over ~10 ms with the phase
+     * running on. Both settle to the same static render. */
+    HsPreset l0, l1;
+    base_preset(&l0, HS_TUBE_JUICY);
+    l1 = l0;
+    l0.band[0].drive_db = 12.0f;
+    l1.band[0].drive_db = 12.0f;
+    l0.lfo_rate = 2.0f;
+    l1.lfo_rate = 2.0f;
+    l0.band[0].lfo = 1.0f;
+    l1.band[0].lfo = 0.0f;
+    fails += !check_case("band 0 lfo 1.0 -> 0", &l0, &l1, 1, 0.5);
 
     printf("\n%s (%d failure%s)\n", fails ? "HS SMOOTH CHECK FAILED" : "all hurusat smoothing checks passed",
            fails, fails == 1 ? "" : "s");

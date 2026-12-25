@@ -381,6 +381,7 @@ static void hs_blend_preset(HsPreset *d, const HsPreset *t, float a)
     if (a >= 1.0f) { *d = *t; return; }
 #define BL(f) d->f = d->f + (t->f - d->f) * a
     BL(output_db);
+    BL(lfo_rate); /* blends like drive; the phase re-anchors, never jumps */
     for (int sp = 0; sp < HS_MAX_SPLITS; ++sp) BL(cross_hz[sp]);
     for (int b = 0; b < HS_MAX_BANDS; ++b) {
         BL(band[b].drive_db); BL(band[b].mix); BL(band[b].bass_db);
@@ -388,12 +389,14 @@ static void hs_blend_preset(HsPreset *d, const HsPreset *t, float a)
         BL(band[b].level_db); BL(band[b].feedback); BL(band[b].fb_freq_hz);
         BL(band[b].dyn); BL(band[b].dyn_thresh_db);
         BL(band[b].dyn_attack_ms); BL(band[b].dyn_release_ms);
+        BL(band[b].lfo); /* blends like drive */
         d->band[b].style = t->band[b].style;
     }
     d->bands = t->bands;
     d->oversample = t->oversample;
     d->slope = t->slope;
     d->stereo = t->stereo;
+    d->lfo_shape = t->lfo_shape; /* categorical: switches instantly, like style */
     d->solo = t->solo;
 #undef BL
 }
@@ -401,10 +404,11 @@ static void hs_blend_preset(HsPreset *d, const HsPreset *t, float a)
 static int hs_preset_converged(const HsPreset *d, const HsPreset *t)
 {
     if (d->bands != t->bands || d->slope != t->slope ||
-        d->stereo != t->stereo ||
+        d->stereo != t->stereo || d->lfo_shape != t->lfo_shape ||
         d->oversample != t->oversample || d->solo != t->solo)
         return 0;
-    if (fabsf(d->output_db - t->output_db) > 1e-4f)
+    if (fabsf(d->output_db - t->output_db) > 1e-4f ||
+        fabsf(d->lfo_rate - t->lfo_rate) > 1e-4f)
         return 0;
     for (int sp = 0; sp < HS_MAX_SPLITS; ++sp)
         if (fabsf(d->cross_hz[sp] - t->cross_hz[sp]) > 1e-3f) return 0;
@@ -422,7 +426,8 @@ static int hs_preset_converged(const HsPreset *d, const HsPreset *t)
             fabsf(d->band[b].dyn - t->band[b].dyn) > 1e-4f ||
             fabsf(d->band[b].dyn_thresh_db - t->band[b].dyn_thresh_db) > 1e-3f ||
             fabsf(d->band[b].dyn_attack_ms - t->band[b].dyn_attack_ms) > 1e-2f ||
-            fabsf(d->band[b].dyn_release_ms - t->band[b].dyn_release_ms) > 1e-2f)
+            fabsf(d->band[b].dyn_release_ms - t->band[b].dyn_release_ms) > 1e-2f ||
+            fabsf(d->band[b].lfo - t->band[b].lfo) > 1e-4f)
             return 0;
     }
     return 1;
@@ -437,6 +442,21 @@ static void hs_slew_bq(HsBqC *d, const HsBqC *t, float a)
     d->a2 += (t->a2 - d->a2) * a;
 }
 
+/* hs_apply variant for the rt path: the LFO phase (position, phase and
+ * rate anchor) is never reset by a control/topology change. */
+static void hs_apply_keep_lfo(HsState *s, const HsPreset *p)
+{
+    unsigned long long pos = s->lfo_pos, apos = s->lfo_anchor_pos;
+    double phase = s->lfo_phase, aphase = s->lfo_anchor_phase;
+    float arate = s->lfo_anchor_rate;
+    hs_apply(s, p);
+    s->lfo_pos = pos;
+    s->lfo_phase = phase;
+    s->lfo_anchor_pos = apos;
+    s->lfo_anchor_phase = aphase;
+    s->lfo_anchor_rate = arate;
+}
+
 static void hs_control_update(HsState *s)
 {
     /* Style/bands/oversample/slope/stereo/solo are topology: apply instantly.
@@ -449,7 +469,7 @@ static void hs_control_update(HsState *s)
                s->tgt.solo != s->cur.solo;
     for (int b = 0; b < HS_MAX_BANDS; ++b)
         if (s->tgt.band[b].style != s->cur.band[b].style) topo = 1;
-    if (topo) { hs_apply(s, &s->tgt); return; }
+    if (topo) { hs_apply_keep_lfo(s, &s->tgt); return; }
 
     float a = (float)(1.0 - exp(-HS_CTRL / (0.010 * (double)s->fs)));
     hs_blend_preset(&s->cur, &s->tgt, a);
@@ -512,6 +532,11 @@ void hs_apply(HsState *s, const HsPreset *in)
         memset(s->bch, 0, sizeof(s->bch));
     }
     s->cur = p;
+    s->lfo_pos = 0; /* hs_apply restarts the LFO at phase 0 */
+    s->lfo_phase = 0.0;
+    s->lfo_anchor_pos = 0;
+    s->lfo_anchor_phase = 0.0;
+    s->lfo_anchor_rate = p.lfo_rate;
     int k = 0;
     while ((1 << k) < p.oversample) k++;
     s->os_stages = k;
@@ -527,13 +552,59 @@ void hs_apply_rt(HsState *s, const HsPreset *in)
 {
     HsPreset p = *in;
     hs_preset_clamp(&p);
-    if (!s->rt_ready) { hs_apply(s, &p); return; } /* first apply: instant, like the CLI */
+    if (!s->rt_ready) {
+        /* first apply: instant, like the CLI (same preserve-phase rule as
+         * hs_control_update: an rt change never restarts the LFO) */
+        hs_apply_keep_lfo(s, &p);
+        return;
+    }
     s->tgt = p;
     s->rt_active = 1;
 }
 
 
 /* ---- process ------------------------------------------------------------ */
+
+/* Global LFO value in -1..+1 at a phase given in cycles (any real value;
+ * the fractional part p in [0,1) selects the point in the cycle, p = 0 at
+ * reset):
+ *   sine:   sin(2*pi*p)              (0 at p=0, +1 at 1/4, 0 at 1/2, -1 at 3/4)
+ *   tri:    p < 0.5 ? -1+4p : 3-4p   (-1 at p=0, 0 at 1/4, +1 at 1/2, 0 at 3/4)
+ *   saw:    2p-1                     (-1 at p=0, 0 at 1/2, ->+1 as p->1)
+ *   square: p < 0.5 ? +1 : -1        (+1 for the first half cycle) */
+static double hs_lfo_frac(double cycles)
+{
+    return cycles - floor(cycles);
+}
+
+/* Phase (cycles) at a global sample index, in closed form from the rate
+ * anchor: anchor_phase + (pos - anchor_pos) * inc. For a fixed rate the
+ * anchor is (0, 0), so the value at a given index is one deterministic
+ * product, identical whatever chunk sizes led here (an accumulating
+ * phase would round differently per chunking and could flip a square/
+ * saw boundary value that lands exactly on a cycle edge). */
+static double hs_lfo_phase_at(const HsState *s, unsigned long long pos,
+                              double inc)
+{
+    long long d = (long long)pos - (long long)s->lfo_anchor_pos;
+    return hs_lfo_frac(s->lfo_anchor_phase + (double)d * inc);
+}
+
+static double hs_lfo_value(int shape, double cycles)
+{
+    double p = hs_lfo_frac(cycles);
+    switch (shape) {
+    case HS_LFO_TRI:
+        return p < 0.5 ? -1.0 + 4.0 * p : 3.0 - 4.0 * p;
+    case HS_LFO_SAW:
+        return 2.0 * p - 1.0;
+    case HS_LFO_SQUARE:
+        return p < 0.5 ? 1.0 : -1.0;
+    case HS_LFO_SINE:
+    default:
+        return sin(2.0 * M_PI * p);
+    }
+}
 
 static inline float frac_delay(HsBandCh *bc, float x, double lat)
 {
@@ -608,11 +679,15 @@ static void hs_process_chunk(HsState *s, float *buf, int frames);
 void hs_process(HsState *s, float *buf, int frames)
 {
     /* Control-rate chunks so a pending preset change converges between
-     * host blocks; the DSP body itself is frame-based. */
+     * host blocks; the DSP body itself is frame-based. Chunk boundaries
+     * are aligned to the global sample count (multiples of HS_CTRL since
+     * reset), not to this call, so the result does not depend on how the
+     * host sizes its blocks. */
     int done = 0;
     while (done < frames) {
+        int room = HS_CTRL - (int)(s->lfo_pos % HS_CTRL);
         int n = frames - done;
-        if (n > HS_CTRL) n = HS_CTRL;
+        if (n > room) n = room;
         if (s->rt_active) hs_control_update(s);
         hs_process_chunk(s, buf + (size_t)done * s->ch, n);
         done += n;
@@ -641,6 +716,67 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
         drv[b] = powf(10.0f, p->band[b].drive_db / 20.0f);
         mix[b] = p->band[b].mix;
         lvl[b] = powf(10.0f, p->band[b].level_db / 20.0f);
+    }
+
+    /* Global LFO -> per-band drive. The effective drive of band b is
+     *   clamp(drive_db + lfo * 12 * lfo_value, 0, 36) dB
+     * and the shaper's drive_db (hence its normalisation/makeup) follows
+     * that effective value exactly as a static drive change does. The
+     * boundary values of the 64-sample control grid block holding each
+     * sample are evaluated once (one powf per band per boundary, no powf
+     * per sample), then drive gain and effective drive_db are linearly
+     * interpolated per sample across the block: no zipper, and a grid
+     * block's values depend only on the global sample index, not on how
+     * the host chunked its calls. With every band's lfo at 0 this whole
+     * path is skipped and the gains above are used unchanged. */
+    int mod_active = 0;
+    for (int b = 0; b < nb; ++b)
+        if (p->band[b].lfo != 0.0f) mod_active = 1;
+    float drv_s[HS_CTRL][HS_MAX_BANDS], eff_s[HS_CTRL][HS_MAX_BANDS];
+    const double lfo_inc = (double)p->lfo_rate / (double)s->fs;
+    /* A rate change re-anchors the closed-form phase at the current
+     * sample (phase itself is continuous), so a blended rate slews the
+     * oscillator without a jump. */
+    if (p->lfo_rate != s->lfo_anchor_rate) {
+        s->lfo_anchor_pos = s->lfo_pos;
+        s->lfo_anchor_phase = s->lfo_phase;
+        s->lfo_anchor_rate = p->lfo_rate;
+    }
+    if (mod_active) {
+        int i = 0;
+        while (i < frames) {
+            unsigned long long gpos = s->lfo_pos + (unsigned long long)i;
+            int off = (int)(gpos % HS_CTRL);
+            int seg = HS_CTRL - off;
+            if (seg > frames - i) seg = frames - i;
+            unsigned long long grid0 = gpos - (unsigned long long)off;
+            double v0 = hs_lfo_value(p->lfo_shape,
+                                     hs_lfo_phase_at(s, grid0, lfo_inc));
+            double v1 = hs_lfo_value(p->lfo_shape,
+                                     hs_lfo_phase_at(s, grid0 + HS_CTRL,
+                                                     lfo_inc));
+            float drv0[HS_MAX_BANDS], drv1[HS_MAX_BANDS];
+            float eff0[HS_MAX_BANDS], eff1[HS_MAX_BANDS];
+            for (int b = 0; b < nb; ++b) {
+                double amt = (double)p->band[b].lfo;
+                double e0 = clampd((double)p->band[b].drive_db + amt * 12.0 * v0,
+                                   0.0, 36.0);
+                double e1 = clampd((double)p->band[b].drive_db + amt * 12.0 * v1,
+                                   0.0, 36.0);
+                eff0[b] = (float)e0;
+                eff1[b] = (float)e1;
+                drv0[b] = powf(10.0f, eff0[b] / 20.0f);
+                drv1[b] = powf(10.0f, eff1[b] / 20.0f);
+            }
+            for (int k = 0; k < seg; ++k) {
+                float t = (float)(off + k) / (float)HS_CTRL;
+                for (int b = 0; b < nb; ++b) {
+                    drv_s[i + k][b] = drv0[b] + (drv1[b] - drv0[b]) * t;
+                    eff_s[i + k][b] = eff0[b] + (eff1[b] - eff0[b]) * t;
+                }
+            }
+            i += seg;
+        }
     }
 
     for (int n = 0; n < frames; ++n) {
@@ -685,13 +821,15 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
                 HsBandCh *bc = &s->bch[b][c];
                 const HsBandParam *bp = &p->band[b];
                 const float band_in = bs[b];
+                const float drv_b = mod_active ? drv_s[n][b] : drv[b];
+                const float eff_b = mod_active ? eff_s[n][b] : bp->drive_db;
                 if (p->solo >= 0 && p->solo != b) {
                     /* keep filter/shaper states moving for a click-free solo,
                      * but do not contribute to the output */
                     if (bp->style != HS_CLEAN && mix[b] > 0.0f) {
                         (void)frac_delay(bc, band_in, s->dry_lat);
-                        (void)band_shape_os(bc, band_in * drv[b], bp->style,
-                                            bp->drive_db, stages);
+                        (void)band_shape_os(bc, band_in * drv_b, bp->style,
+                                            eff_b, stages);
                     }
                     continue;
                 }
@@ -708,8 +846,8 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
                 }
                 float proc = dry;
                 if (bp->style != HS_CLEAN && mix[b] > 0.0f) {
-                    proc = band_shape_os(bc, in * drv[b], bp->style,
-                                         bp->drive_db, stages);
+                    proc = band_shape_os(bc, in * drv_b, bp->style,
+                                         eff_b, stages);
                     /* DC blocker (removes asymmetry offset / rectify DC) */
                     float y = proc - bc->dc_x1 + dc_R * bc->dc_y1;
                     bc->dc_x1 = proc;
@@ -744,4 +882,12 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
             buf[(size_t)n * ch + 1] = out_ch[0] - out_ch[1];
         }
     }
+    /* The global sample count chunk boundaries align to advances by
+     * exactly the samples just processed, whether or not any band is
+     * modulated right now, so raising an lfo amount later joins the
+     * oscillator mid-cycle; lfo_phase caches the closed-form phase at
+     * the new position (the re-anchor point if the rate changes next). */
+    s->lfo_phase = hs_lfo_phase_at(s, s->lfo_pos + (unsigned long long)frames,
+                                   lfo_inc);
+    s->lfo_pos += (unsigned long long)frames;
 }

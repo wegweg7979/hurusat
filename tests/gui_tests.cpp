@@ -119,6 +119,14 @@ void GuiTests::clamping()
     QCOMPARE(sat.rawPreset().band[0].dyn_attack_ms, 0.5f);
     sat.setBandValue(0, "dyn_rel", 99999.0);
     QCOMPARE(sat.rawPreset().band[0].dyn_release_ms, 2000.0f);
+    // lfo amount key and its clamp
+    sat.setBandValue(0, "lfo", 5.0);
+    QCOMPARE(sat.rawPreset().band[0].lfo, 1.0f);
+    sat.setBandValue(0, "lfo", -5.0);
+    QCOMPARE(sat.rawPreset().band[0].lfo, -1.0f);
+    QCOMPARE(sat.selectedBand().value("lfo").toDouble(), -1.0);
+    sat.setBandValue(0, "lfo", 0.4);
+    QVERIFY(qAbs(sat.selectedBand().value("lfo").toDouble() - 0.4) < 1e-6);
     QCOMPARE(sat.selectedBand().value("dyn").toDouble(), -1.0);
     sat.setBandValue(0, "dyn", 0.4);
     sat.setBandValue(0, "feedback", 0.5);
@@ -149,6 +157,16 @@ void GuiTests::clamping()
     badStereo.stereo = 7;
     sat.setRawPreset(badStereo);
     QCOMPARE(sat.rawPreset().stereo, HS_STEREO_LR);
+    // an invalid lfo shape/rate in a raw preset clamps to sine / range
+    HsPreset badLfo = threeBands();
+    badLfo.lfo_shape = 7;
+    badLfo.lfo_rate = 100.0f;
+    sat.setRawPreset(badLfo);
+    QCOMPARE(sat.rawPreset().lfo_shape, HS_LFO_SINE);
+    QCOMPARE(sat.rawPreset().lfo_rate, 20.0f);
+    badLfo.lfo_rate = 0.0f;
+    sat.setRawPreset(badLfo);
+    QCOMPARE(sat.rawPreset().lfo_rate, 0.05f);
 }
 
 void GuiTests::undoRedo()
@@ -192,6 +210,10 @@ void GuiTests::presetRoundTrip()
     p.oversample = 8;
     p.slope = 48;
     p.stereo = HS_STEREO_MS;
+    p.lfo_rate = 2.5f;
+    p.lfo_shape = HS_LFO_TRI;
+    p.band[0].lfo = -0.25f;
+    p.band[1].lfo = 0.75f;
     p.output_db = -2.0f;
     sat.setRawPreset(p);
     sat.savePreset("t1");
@@ -203,6 +225,10 @@ void GuiTests::presetRoundTrip()
     QCOMPARE(sat.oversample(), 8);
     QCOMPARE(sat.rawPreset().slope, 48);
     QCOMPARE(sat.rawPreset().stereo, HS_STEREO_MS);
+    QVERIFY(qAbs(sat.rawPreset().lfo_rate - 2.5f) < 0.01f);
+    QCOMPARE(sat.rawPreset().lfo_shape, HS_LFO_TRI);
+    QVERIFY(qAbs(sat.rawPreset().band[0].lfo + 0.25f) < 0.005f);
+    QVERIFY(qAbs(sat.rawPreset().band[1].lfo - 0.75f) < 0.005f);
     QCOMPARE(sat.rawPreset().band[1].style, (int)HS_AMP_US);
     QVERIFY(qAbs(sat.rawPreset().band[1].drive_db - 22.0f) < 0.05f);
     QVERIFY(qAbs(sat.rawPreset().band[1].bass_db + 4.5f) < 0.05f);
@@ -218,6 +244,9 @@ void GuiTests::sharedRoundTrip()
     p.oversample = 4;
     p.slope = 12;
     p.stereo = HS_STEREO_MS;
+    p.lfo_rate = 3.25f;
+    p.lfo_shape = HS_LFO_SQUARE;
+    p.band[2].lfo = -0.6f;
     sat.setRawPreset(p);
     sat.setBandValue(0, "drive", 13.0);
     HsShared *sh = sat.shared();
@@ -230,6 +259,9 @@ void GuiTests::sharedRoundTrip()
     QCOMPARE(got.oversample, 4);
     QCOMPARE(got.slope, 12);
     QCOMPARE(got.stereo, HS_STEREO_MS);
+    QVERIFY(qAbs(got.lfo_rate - 3.25f) < 0.001f);
+    QCOMPARE(got.lfo_shape, HS_LFO_SQUARE);
+    QVERIFY(qAbs(got.band[2].lfo + 0.6f) < 0.001f);
     QVERIFY(qAbs(got.band[0].drive_db - 13.0f) < 0.01f);
     QVERIFY(qAbs(got.cross_hz[0] - 300.0f) < 1.0f);
 }

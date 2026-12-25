@@ -1032,6 +1032,470 @@ static void test_dynamics(void)
     check(att_gain[0] < att_gain[1] - 1.5, "slower attack holds back the gain reduction");
 }
 
+/* ---- LFO -> drive ---------------------------------------------------------- */
+
+#define LFO_WIN  1200 /* 25 ms = 25 whole cycles of the 1 kHz probe tone */
+#define LFO_LEAD 1800 /* settle time before window 0 (offset into the cycle) */
+#define LFO_NWIN 40   /* 1 s of windows = 2 whole 2 Hz LFO periods */
+
+/* THD (%) of a window of a 1 kHz tone by direct DFT at the harmonics.
+ * `start` is a global frame index, so the DFT phases are coherent. */
+static double window_thd(const float *buf, int start, int len, int ch)
+{
+    double amp[6];
+    for (int m = 1; m <= 5; ++m) {
+        double re = 0.0, im = 0.0;
+        for (int i = 0; i < len; ++i) {
+            double ph = 2.0 * M_PI * (double)m * 1000.0 * (start + i) / FS;
+            double v = buf[2 * (start + i) + ch];
+            re += v * cos(ph);
+            im += v * sin(ph);
+        }
+        amp[m] = hypot(re, im);
+    }
+    double harm = 0.0;
+    for (int m = 2; m <= 5; ++m) harm += amp[m] * amp[m];
+    return 100.0 * sqrt(harm) / (amp[1] + 1e-30);
+}
+
+static HsPreset lfo_preset(int shape, float rate, float amt, float drive)
+{
+    HsPreset p = base_preset(HS_TUBE_JUICY, drive, 4);
+    p.lfo_shape = shape;
+    p.lfo_rate = rate;
+    p.band[0].lfo = amt;
+    return p;
+}
+
+/* Windowed THD sequence of a 1 kHz -12 dBFS tone through `p`. Window k
+ * covers global frames [LFO_LEAD + k*LFO_WIN, +LFO_WIN); with a 2 Hz LFO
+ * its centre phase is (LFO_LEAD + 600 + 1200k) * 2 / FS cycles. */
+static void lfo_windows(const HsPreset *p, double *thd, int nwin, int ch,
+                        double *peak_out)
+{
+    int total = LFO_LEAD + nwin * LFO_WIN;
+    float *buf = (float *)calloc((size_t)total * 2, sizeof(float));
+    if (!buf) { perror("calloc"); exit(2); }
+    make_sine(buf, total, 1000.0, -12.0);
+    HsState st;
+    setup(&st, p);
+    hs_process(&st, buf, total);
+    double peak = 0.0;
+    for (int i = 0; i < 2 * total; ++i) {
+        if (!isfinite(buf[i])) peak = -1.0;
+        else if (fabs((double)buf[i]) > peak) peak = fabs((double)buf[i]);
+    }
+    for (int k = 0; k < nwin; ++k)
+        thd[k] = window_thd(buf, LFO_LEAD + k * LFO_WIN, LFO_WIN, ch);
+    free(buf);
+    if (peak_out) *peak_out = peak;
+}
+
+static double lfo_static_thd(double drive_db)
+{
+    HsPreset p = lfo_preset(HS_LFO_SINE, 1.0f, 0.0f, (float)drive_db);
+    double thd[1];
+    lfo_windows(&p, thd, 1, 0, NULL);
+    return thd[0];
+}
+
+/* Documented shape formulas (mirror of README/dsp.c), for quoting the
+ * expected lfo_value at a window centre. */
+static double lfo_shape_value(int shape, double cycles)
+{
+    double p = cycles - floor(cycles);
+    switch (shape) {
+    case HS_LFO_TRI:    return p < 0.5 ? -1.0 + 4.0 * p : 3.0 - 4.0 * p;
+    case HS_LFO_SAW:    return 2.0 * p - 1.0;
+    case HS_LFO_SQUARE: return p < 0.5 ? 1.0 : -1.0;
+    default:            return sin(2.0 * M_PI * p);
+    }
+}
+
+static double seq_dft_mag(const double *seq, int n, int bin)
+{
+    double mean = 0.0;
+    for (int i = 0; i < n; ++i) mean += seq[i];
+    mean /= n;
+    double re = 0.0, im = 0.0;
+    for (int i = 0; i < n; ++i) {
+        double ph = 2.0 * M_PI * bin * i / n;
+        re += (seq[i] - mean) * cos(ph);
+        im += (seq[i] - mean) * sin(ph);
+    }
+    return hypot(re, im);
+}
+
+static int seq_arg(const double *seq, int n, int want_max)
+{
+    int best = 0;
+    for (int i = 1; i < n; ++i)
+        if (want_max ? seq[i] > seq[best] : seq[i] < seq[best]) best = i;
+    return best;
+}
+
+static void print_seq(const char *label, const double *seq, int n)
+{
+    printf("     %s window THD %%:", label);
+    for (int i = 0; i < n; ++i) {
+        if (i % 20 == 0) printf("\n       ");
+        printf(" %5.2f", seq[i]);
+    }
+    printf("\n");
+}
+
+static void test_lfo(void)
+{
+    double sine[LFO_NWIN], neg[LFO_NWIN], fast[LFO_NWIN], tri[LFO_NWIN],
+        sqr[LFO_NWIN], saw[LFO_NWIN];
+
+    /* --- sine, 2 Hz, amount +1: THD must oscillate at 2 Hz --- */
+    {
+        HsPreset p = lfo_preset(HS_LFO_SINE, 2.0f, 1.0f, 12.0f);
+        lfo_windows(&p, sine, LFO_NWIN, 0, NULL);
+        print_seq("sine 2 Hz lfo +1 (drive 12)", sine, LFO_NWIN);
+        double hi = sine[seq_arg(sine, LFO_NWIN, 1)];
+        double lo = sine[seq_arg(sine, LFO_NWIN, 0)];
+        int kmax = seq_arg(sine, LFO_NWIN, 1), kmin = seq_arg(sine, LFO_NWIN, 0);
+        double d1 = seq_dft_mag(sine, LFO_NWIN, 1), d2 = seq_dft_mag(sine, LFO_NWIN, 2);
+        double d3 = seq_dft_mag(sine, LFO_NWIN, 3), d4 = seq_dft_mag(sine, LFO_NWIN, 4);
+        double d6 = seq_dft_mag(sine, LFO_NWIN, 6);
+        int dom = 1;
+        for (int b = 2; b < LFO_NWIN / 2; ++b)
+            if (seq_dft_mag(sine, LFO_NWIN, b) > seq_dft_mag(sine, LFO_NWIN, dom))
+                dom = b;
+        printf("     sine: peak/trough %.2f/%.2f%% = x%.2f, argmax %d (mod 20 = %d), "
+               "argmin %d (mod 20 = %d); DFT of window sequence: "
+               "bin1 %.3f bin2 %.3f bin3 %.3f bin4 %.3f bin6 %.3f, dominant bin %d (%.0f Hz)\n",
+               hi, lo, hi / lo, kmax, kmax % 20, kmin, kmin % 20,
+               d1, d2, d3, d4, d6, dom, dom * (double)FS / (LFO_NWIN * LFO_WIN));
+        check(hi / lo > 3.0, "sine LFO: window THD peak/trough ratio > 3");
+        check(dom == 2, "sine LFO: dominant DFT component of the window sequence is 2 Hz");
+        check(kmax % 20 >= 2 && kmax % 20 <= 4 && kmin % 20 >= 12 && kmin % 20 <= 14,
+              "sine LFO: THD peaks 1/4 cycle in and troughs 3/4 cycle in");
+        /* known phase: window 3 centres on global frame 6000 = phase 0.25,
+         * lfo_value = +1, effective drive 24 dB */
+        double ref24 = lfo_static_thd(24.0);
+        double v = lfo_shape_value(HS_LFO_SINE, 0.25);
+        printf("     sine window 3 @ phase 0.25: lfo_value %+.2f, eff. drive %.0f dB, "
+               "measured THD %.2f%% vs static-24dB %.2f%% (ratio %.2f)\n",
+               v, 12.0 + 12.0 * v, sine[3], ref24, sine[3] / ref24);
+        check(sine[3] / ref24 > 0.65 && sine[3] / ref24 < 1.5,
+              "sine LFO at phase 0.25 matches static THD at +12 dB modulation");
+    }
+
+    /* --- negative amount inverts the modulation --- */
+    {
+        HsPreset p = lfo_preset(HS_LFO_SINE, 2.0f, -1.0f, 12.0f);
+        lfo_windows(&p, neg, LFO_NWIN, 0, NULL);
+        int kmax = seq_arg(neg, LFO_NWIN, 1), kmin = seq_arg(neg, LFO_NWIN, 0);
+        double hi = neg[kmax], lo = neg[kmin];
+        printf("     lfo -1: peak/trough %.2f/%.2f%% = x%.2f, argmax %d (mod 20 = %d), "
+               "argmin %d (mod 20 = %d)\n",
+               hi, lo, hi / lo, kmax, kmax % 20, kmin, kmin % 20);
+        check(hi / lo > 3.0, "negative lfo: window THD still oscillates strongly");
+        check(kmax % 20 >= 12 && kmax % 20 <= 14 && kmin % 20 >= 2 && kmin % 20 <= 4,
+              "negative lfo: peak/trough swap half a period vs +1");
+    }
+
+    /* --- rate 4 Hz: half the period of 2 Hz --- */
+    {
+        HsPreset p = lfo_preset(HS_LFO_SINE, 4.0f, 1.0f, 12.0f);
+        lfo_windows(&p, fast, LFO_NWIN, 0, NULL);
+        int dom = 1;
+        for (int b = 2; b < LFO_NWIN / 2; ++b)
+            if (seq_dft_mag(fast, LFO_NWIN, b) > seq_dft_mag(fast, LFO_NWIN, dom))
+                dom = b;
+        printf("     sine 4 Hz: DFT dominant bin %d (%.0f Hz), bin4 %.3f vs bin2 %.3f\n",
+               dom, dom * (double)FS / (LFO_NWIN * LFO_WIN),
+               seq_dft_mag(fast, LFO_NWIN, 4), seq_dft_mag(fast, LFO_NWIN, 2));
+        check(dom == 4, "4 Hz LFO: dominant DFT component is 4 Hz (half the 2 Hz period)");
+    }
+
+    /* --- shapes --- */
+    {
+        HsPreset p = lfo_preset(HS_LFO_SQUARE, 2.0f, 1.0f, 12.0f);
+        lfo_windows(&p, sqr, LFO_NWIN, 0, NULL);
+        print_seq("square 2 Hz lfo +1 (drive 12)", sqr, LFO_NWIN);
+        double hi_min = sqr[1], hi_max = sqr[1];
+        for (int k = 1; k <= 6; ++k) {
+            if (sqr[k] < hi_min) hi_min = sqr[k];
+            if (sqr[k] > hi_max) hi_max = sqr[k];
+        }
+        double lo_min = sqr[10], lo_max = sqr[10];
+        for (int k = 10; k <= 16; ++k) {
+            if (sqr[k] < lo_min) lo_min = sqr[k];
+            if (sqr[k] > lo_max) lo_max = sqr[k];
+        }
+        double d2 = seq_dft_mag(sqr, LFO_NWIN, 2), d6 = seq_dft_mag(sqr, LFO_NWIN, 6);
+        printf("     square: high plateau (win 1-6) %.2f..%.2f%%, low plateau "
+               "(win 10-16) %.2f..%.2f%%, transition win 8 %.2f%%; "
+               "DFT bin6/bin2 %.3f\n",
+               hi_min, hi_max, lo_min, lo_max, sqr[8], d6 / d2);
+        check(hi_min > 2.0 * lo_max, "square LFO: two flat plateaus, high >> low");
+        check(sqr[8] > lo_max && sqr[8] < hi_min,
+              "square LFO: the window straddling the step sits between the plateaus");
+        /* known phases: win 3 centre phase 0.25 -> +1 (eff. 24 dB),
+         * win 13 centre phase 0.75 -> -1 (eff. 0 dB) */
+        double ref24 = lfo_static_thd(24.0), ref0 = lfo_static_thd(0.0);
+        printf("     square win 3 @ phase 0.25 (value %+.0f, eff. 24 dB): %.2f%% vs "
+               "static %.2f%%; win 13 @ phase 0.75 (value %+.0f, eff. 0 dB): %.2f%% "
+               "vs static %.2f%%\n",
+               lfo_shape_value(HS_LFO_SQUARE, 0.25), sqr[3], ref24,
+               lfo_shape_value(HS_LFO_SQUARE, 0.75), sqr[13], ref0);
+        check(sqr[3] / ref24 > 0.65 && sqr[3] / ref24 < 1.5 &&
+              sqr[13] / ref0 > 0.65 && sqr[13] / ref0 < 1.5,
+              "square LFO plateaus match static THD at eff. drives 24/0 dB");
+    }
+    {
+        HsPreset p = lfo_preset(HS_LFO_TRI, 2.0f, 1.0f, 12.0f);
+        lfo_windows(&p, tri, LFO_NWIN, 0, NULL);
+        print_seq("tri 2 Hz lfo +1 (drive 12)", tri, LFO_NWIN);
+        int kmax = seq_arg(tri, LFO_NWIN, 1);
+        double ref24 = lfo_static_thd(24.0);
+        printf("     tri: argmax %d (mod 20 = %d), win 3 (phase 0.25, value %+.2f) "
+               "%.2f%% vs sine win 3 %.2f%%; win 8 @ phase 0.5 (value %+.0f, "
+               "eff. 24 dB) %.2f%% vs static %.2f%% (ratio %.2f)\n",
+               kmax, kmax % 20, lfo_shape_value(HS_LFO_TRI, 0.25), tri[3],
+               sine[3], lfo_shape_value(HS_LFO_TRI, 0.5), tri[8], ref24,
+               tri[8] / ref24);
+        check(kmax % 20 >= 7 && kmax % 20 <= 9,
+              "tri LFO: THD peaks at phase 0.5 (half a period after the sine peak)");
+        check(tri[3] < 0.66 * sine[3],
+              "tri LFO differs from sine at phase 0.25 (tri value 0, sine +1)");
+        check(tri[8] / ref24 > 0.65 && tri[8] / ref24 < 1.5,
+              "tri LFO at phase 0.5 matches static THD at eff. drive 24 dB");
+    }
+    {
+        HsPreset p = lfo_preset(HS_LFO_SAW, 2.0f, 1.0f, 12.0f);
+        lfo_windows(&p, saw, LFO_NWIN, 0, NULL);
+        print_seq("saw 2 Hz lfo +1 (drive 12)", saw, LFO_NWIN);
+        double ref12 = lfo_static_thd(12.0);
+        printf("     saw: win 0 %.2f%%, win 8 @ phase 0.5 (value %+.2f, eff. 12 dB) "
+               "%.2f%% vs static %.2f%% (ratio %.2f), win 17 %.2f%%, win 18 %.2f%%, "
+               "win 19 %.2f%%\n",
+               saw[0], lfo_shape_value(HS_LFO_SAW, 0.5), saw[8], ref12,
+               saw[8] / ref12, saw[17], saw[18], saw[19]);
+        check(saw[17] > saw[9] && saw[9] > saw[0] && saw[17] > 2.0 * saw[0],
+              "saw LFO: THD climbs across the cycle (asymmetric ramp)");
+        check(saw[17] > saw[18] && saw[18] > saw[19] && saw[17] > 3.0 * saw[19],
+              "saw LFO: THD falls off a cliff at the wrap");
+        check(saw[8] / ref12 > 0.6 && saw[8] / ref12 < 1.6,
+              "saw LFO at phase 0.5 matches static THD at eff. drive 12 dB");
+    }
+
+    /* --- chunk-size invariance --- */
+    {
+        enum { N = 48000 };
+        static float ref[2 * N], got[2 * N];
+        HsPreset p = lfo_preset(HS_LFO_SINE, 2.0f, 1.0f, 12.0f);
+        make_sine(ref, N, 1000.0, -12.0);
+        memcpy(got, ref, sizeof(ref));
+        HsState st;
+        setup(&st, &p);
+        hs_process(&st, got, N);
+        memcpy(ref, got, sizeof(ref)); /* ref now holds the one-call render */
+        /* (regenerate the input below for each chunking run) */
+        double d64 = 0.0, d37 = 0.0;
+        {
+            float *input = (float *)malloc(sizeof(float) * 2 * N);
+            make_sine(input, N, 1000.0, -12.0);
+            memcpy(got, input, sizeof(float) * 2 * N);
+            setup(&st, &p);
+            for (int pos = 0; pos < N; pos += 64)
+                hs_process(&st, got + 2 * pos, 64);
+            d64 = max_diff(ref, got, 2 * N);
+            memcpy(got, input, sizeof(float) * 2 * N);
+            setup(&st, &p);
+            for (int pos = 0; pos < N; ) {
+                int n = N - pos < 37 ? N - pos : 37;
+                hs_process(&st, got + 2 * pos, n);
+                pos += n;
+            }
+            d37 = max_diff(ref, got, 2 * N);
+            free(input);
+        }
+        printf("     chunk invariance (sine 2 Hz): 64-frame chunks vs one call "
+               "max diff %.3g; 37-frame chunks vs one call %.3g\n", d64, d37);
+        check(d64 < 1e-6, "LFO chunk invariance: 64-frame chunks == one call");
+        check(d37 < 1e-4, "LFO chunk invariance: 37-frame chunks == one call (tiny tolerance)");
+        /* square steps land inside blocks: the grid interpolation must
+         * still be chunking-independent */
+        {
+            float *input = (float *)malloc(sizeof(float) * 2 * N);
+            make_sine(input, N, 1000.0, -12.0);
+            HsPreset sq = lfo_preset(HS_LFO_SQUARE, 2.0f, 1.0f, 12.0f);
+            memcpy(got, input, sizeof(float) * 2 * N);
+            setup(&st, &sq);
+            hs_process(&st, got, N);
+            memcpy(ref, got, sizeof(float) * 2 * N);
+            memcpy(got, input, sizeof(float) * 2 * N);
+            setup(&st, &sq);
+            for (int pos = 0; pos < N; ) {
+                int n = N - pos < 37 ? N - pos : 37;
+                hs_process(&st, got + 2 * pos, n);
+                pos += n;
+            }
+            double dq = max_diff(ref, got, 2 * N);
+            printf("     chunk invariance (square 2 Hz): 37-frame chunks vs one "
+                   "call max diff %.3g\n", dq);
+            check(dq < 1e-4, "LFO chunk invariance holds for square steps too");
+            free(input);
+        }
+    }
+
+    /* --- explicit lfo 0 == amount off, whatever rate/shape --- */
+    {
+        enum { N = 8192 };
+        static float a[2 * N], b[2 * N];
+        make_sine(a, N, 1000.0, -12.0);
+        memcpy(b, a, sizeof(a));
+        HsPreset p = lfo_preset(HS_LFO_SQUARE, 7.3f, 0.0f, 12.0f);
+        HsState st;
+        setup(&st, &p);
+        hs_process(&st, a, N);
+        HsPreset q = lfo_preset(HS_LFO_SINE, 1.0f, 0.0f, 12.0f);
+        setup(&st, &q);
+        hs_process(&st, b, N);
+        double d = max_diff(a, b, 2 * N);
+        printf("     lfo explicit 0 (square 7.3 Hz) vs 0 (sine 1 Hz): max diff %.3g\n", d);
+        check(d == 0.0, "lfo amount 0 is bit-identical regardless of rate/shape");
+    }
+
+    /* --- both stereo channels modulated (asymmetric levels) --- */
+    {
+        int total = LFO_LEAD + LFO_NWIN * LFO_WIN;
+        float *buf = (float *)calloc((size_t)total * 2, sizeof(float));
+        if (!buf) { perror("calloc"); exit(2); }
+        double al = pow(10.0, -12.0 / 20.0), ar = pow(10.0, -24.0 / 20.0);
+        for (int i = 0; i < total; ++i) {
+            double v = sin(2.0 * M_PI * 1000.0 * i / FS);
+            buf[2 * i] = (float)(al * v);
+            buf[2 * i + 1] = (float)(ar * v);
+        }
+        HsPreset p = lfo_preset(HS_LFO_SINE, 2.0f, 1.0f, 12.0f);
+        HsState st;
+        setup(&st, &p);
+        hs_process(&st, buf, total);
+        double thd_r[LFO_NWIN];
+        int bad = 0;
+        for (int i = 0; i < 2 * total; ++i)
+            if (!isfinite(buf[i])) bad++;
+        for (int k = 0; k < LFO_NWIN; ++k)
+            thd_r[k] = window_thd(buf, LFO_LEAD + k * LFO_WIN, LFO_WIN, 1);
+        double hi = thd_r[seq_arg(thd_r, LFO_NWIN, 1)];
+        double lo = thd_r[seq_arg(thd_r, LFO_NWIN, 0)];
+        printf("     stereo asym (R at -24 dBFS): R peak/trough %.2f/%.2f%% = x%.2f, "
+               "non-finite %d\n", hi, lo, hi / lo, bad);
+        free(buf);
+        check(bad == 0 && hi / lo > 2.0,
+              "LFO modulates both stereo channels (quiet R still oscillates)");
+    }
+
+    /* --- slopes + mid/side with the LFO running; extreme drive stays sane --- */
+    {
+        static const int slopes[3] = { 12, 24, 48 };
+        int bad = 0;
+        double worst = 0.0;
+        for (int si = 0; si < 3; ++si) {
+            for (int ms_mode = 0; ms_mode < 2; ++ms_mode) {
+                HsPreset p = lfo_preset(HS_LFO_TRI, 3.0f, 0.8f, 18.0f);
+                p.bands = 4;
+                p.slope = slopes[si];
+                p.stereo = ms_mode ? HS_STEREO_MS : HS_STEREO_LR;
+                p.cross_hz[0] = 200; p.cross_hz[1] = 1500; p.cross_hz[2] = 6000;
+                for (int b = 0; b < 4; ++b) p.band[b] = p.band[0];
+                HsState st;
+                setup(&st, &p);
+                float buf[2 * 8192];
+                srand(4242 + si * 7 + ms_mode);
+                for (int i = 0; i < 8192; ++i) {
+                    float v = ((float)rand() / RAND_MAX * 2.0f - 1.0f) * 0.5f;
+                    buf[2 * i] = v;
+                    buf[2 * i + 1] = 0.7f * v;
+                }
+                hs_process(&st, buf, 8192);
+                for (int i = 0; i < 2 * 8192; ++i) {
+                    if (!isfinite(buf[i])) bad++;
+                    if (fabs((double)buf[i]) > worst) worst = fabs((double)buf[i]);
+                }
+            }
+        }
+        printf("     LFO on all slopes x lr/ms (4-band tri): peak %.2f\n", worst);
+        check(bad == 0 && worst < 20.0, "LFO runs finite on every slope and in ms mode");
+    }
+    {
+        double peak = 0.0;
+        int bad = 0;
+        for (int sgn = 0; sgn < 2; ++sgn) {
+            HsPreset p = lfo_preset(HS_LFO_SINE, 2.0f, sgn ? -1.0f : 1.0f, 36.0f);
+            float *buf = (float *)calloc((size_t)FS * 2, sizeof(float));
+            if (!buf) { perror("calloc"); exit(2); }
+            make_sine(buf, FS, 1000.0, -12.0);
+            HsState st;
+            setup(&st, &p);
+            hs_process(&st, buf, FS);
+            for (int i = 0; i < 2 * FS; ++i) {
+                if (!isfinite(buf[i])) bad++;
+                if (fabs((double)buf[i]) > peak) peak = fabs((double)buf[i]);
+            }
+            free(buf);
+        }
+        printf("     drive 36 + lfo +/-1 (eff. clamped 24..36 dB): peak %.2f\n", peak);
+        check(bad == 0 && peak < 10.0 && peak > 0.0,
+              "modulated drive at the 36 dB ceiling stays finite and bounded");
+    }
+
+    /* --- phase: preserved by rt/topology, restarted by direct hs_apply --- */
+    {
+        HsPreset p = lfo_preset(HS_LFO_SINE, 2.0f, 1.0f, 12.0f);
+        HsState st;
+        setup(&st, &p);
+        float buf[2 * 5120];
+        make_sine(buf, 5120, 1000.0, -12.0);
+        hs_process(&st, buf, 5120);
+        unsigned long long pos0 = st.lfo_pos;
+        double ph0 = st.lfo_phase;
+        HsPreset q = p;
+        q.slope = 48; /* topology switch through the rt path */
+        hs_apply_rt(&st, &q);
+        hs_process(&st, buf, 512);
+        double expect = ph0 + 512.0 * 2.0 / FS;
+        expect -= floor(expect);
+        printf("     rt topology switch: lfo_pos %llu -> %llu, phase %.6f -> %.6f "
+               "(expected %.6f)\n",
+               pos0, st.lfo_pos, ph0, st.lfo_phase, expect);
+        check(pos0 == 5120 && st.lfo_pos == pos0 + 512 &&
+              fabs(st.lfo_phase - expect) < 1e-9,
+              "LFO phase is not reset by an rt topology switch");
+        hs_apply(&st, &p);
+        check(st.lfo_pos == 0 && st.lfo_phase == 0.0,
+              "direct hs_apply restarts the LFO phase at 0");
+    }
+
+    /* --- clamps --- */
+    {
+        HsPreset c;
+        hs_preset_default(&c);
+        c.lfo_rate = 100.0f; c.lfo_shape = 99; c.band[0].lfo = 5.0f;
+        hs_preset_clamp(&c);
+        check(c.lfo_rate == 20.0f && c.lfo_shape == HS_LFO_SINE && c.band[0].lfo == 1.0f,
+              "lfo_rate/lfo_shape/lfo clamp high (20 Hz, sine, +1)");
+        c.lfo_rate = 0.0f; c.lfo_shape = -2; c.band[0].lfo = -5.0f;
+        hs_preset_clamp(&c);
+        check(c.lfo_rate == 0.05f && c.lfo_shape == HS_LFO_SINE && c.band[0].lfo == -1.0f,
+              "lfo_rate/lfo_shape/lfo clamp low (0.05 Hz, sine, -1)");
+    }
+}
+
+struct collect { char buf[8192]; };
+static void collect_line(const char *line, void *ud)
+{
+    struct collect *c = (struct collect *)ud;
+    strncat(c->buf, line, sizeof(c->buf) - strlen(c->buf) - 2);
+    strcat(c->buf, "\n");
+}
+
 static void test_preset_roundtrip(void)
 {
     HsPreset p;
@@ -1039,6 +1503,8 @@ static void test_preset_roundtrip(void)
     p.bands = 2;
     p.slope = 48;
     p.stereo = HS_STEREO_MS;
+    p.lfo_rate = 2.5f;
+    p.lfo_shape = HS_LFO_SAW;
     p.cross_hz[0] = 600.0f;
     p.band[0].style = HS_TAPE_WARM;
     p.band[0].drive_db = 14.0f;
@@ -1049,6 +1515,8 @@ static void test_preset_roundtrip(void)
     p.band[0].dyn_thresh_db = -22.0f;
     p.band[0].dyn_attack_ms = 3.0f;
     p.band[0].dyn_release_ms = 90.0f;
+    p.band[0].lfo = 0.75f;
+    p.band[1].lfo = -0.5f;
     p.band[1].style = HS_CLEAN;
     p.band[1].mix = 0.5f;
     p.band[1].dyn = -0.35f;
@@ -1056,6 +1524,29 @@ static void test_preset_roundtrip(void)
 
     const char *path = "/tmp/hs_roundtrip.sat";
     check(hs_preset_save_file(path, &p) == 0, "preset save with fb/dyn fields");
+    {
+        struct collect coll;
+        coll.buf[0] = 0;
+        hs_preset_print(&p, collect_line, &coll);
+        check(strstr(coll.buf, "lfo_rate = 2.5\n") != NULL,
+              "print writes the lfo_rate header key");
+        check(strstr(coll.buf, "lfo_shape = saw\n") != NULL,
+              "print writes the lfo_shape header key");
+        char *band = strstr(coll.buf, "band = tape_warm");
+        check(band && strstr(band, "90.0 0.75\n") != NULL,
+              "printed band line ends dyn_rel then lfo");
+        int ntok = 0;
+        if (band) {
+            char *nl = strchr(band, '\n');
+            if (nl) *nl = 0;
+            char *save = NULL;
+            for (char *tok = strtok_r(band, " ", &save); tok;
+                 tok = strtok_r(NULL, " ", &save))
+                ntok++;
+        }
+        printf("     printed band line tokens: %d (band, =, 15 fields)\n", ntok);
+        check(band && ntok == 17, "print writes 15 band fields (17 tokens with 'band =')");
+    }
     HsPreset q;
     char err[128] = "";
     int ok = hs_preset_parse_file(path, &q, err, sizeof(err)) == 0;
@@ -1064,6 +1555,10 @@ static void test_preset_roundtrip(void)
     if (!ok) return;
     check(q.slope == 48, "slope round-trips through preset save/parse");
     check(q.stereo == HS_STEREO_MS, "stereo round-trips through preset save/parse");
+    check(fabsf(q.lfo_rate - 2.5f) < 0.01f && q.lfo_shape == HS_LFO_SAW,
+          "lfo_rate/lfo_shape round-trip through preset save/parse");
+    check(fabsf(q.band[0].lfo - 0.75f) < 0.01f && fabsf(q.band[1].lfo + 0.5f) < 0.01f,
+          "per-band lfo round-trips (15th band field)");
     check(q.band[0].style == HS_TAPE_WARM && fabsf(q.band[0].drive_db - 14.0f) < 0.1f &&
           fabsf(q.band[0].bass_db + 2.0f) < 0.1f, "existing band fields round-trip");
     check(fabsf(q.band[0].feedback - 0.6f) < 0.002f &&
@@ -1095,6 +1590,36 @@ static void test_preset_roundtrip(void)
           "preset files without slope parse as 24 dB/oct");
     check(ok && old.stereo == HS_STEREO_LR,
           "preset files without stereo parse as lr");
+    check(ok && old.lfo_rate == 1.0f && old.lfo_shape == HS_LFO_SINE &&
+          old.band[0].lfo == 0.0f,
+          "preset files without lfo keys parse as 1.0 Hz sine, lfo 0");
+    /* a 14-field band line (fb/dyn tail, no lfo) parses with lfo off */
+    f = fopen(path, "w");
+    if (f) {
+        fputs("band = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0 "
+              "0.100 900 0.20 -20.0 4.0 80.0\n", f);
+        fclose(f);
+    }
+    HsPreset old14;
+    ok = hs_preset_parse_file(path, &old14, err, sizeof(err)) == 0;
+    remove(path);
+    check(ok && fabsf(old14.band[0].feedback - 0.1f) < 0.01f &&
+          fabsf(old14.band[0].dyn - 0.2f) < 0.01f && old14.band[0].lfo == 0.0f,
+          "old 14-field preset lines parse with lfo 0");
+    /* explicit lfo keys parsing to the defaults == a file without them */
+    f = fopen(path, "w");
+    if (f) {
+        fputs("lfo_rate = 1.0\nlfo_shape = sine\n"
+              "band = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0 "
+              "0.000 1200 0.00 -24.0 5.0 120.0 0.00\n", f);
+        fclose(f);
+    }
+    HsPreset expl;
+    ok = hs_preset_parse_file(path, &expl, err, sizeof(err)) == 0;
+    remove(path);
+    check(ok && expl.lfo_rate == old.lfo_rate && expl.lfo_shape == old.lfo_shape &&
+          expl.band[0].lfo == old.band[0].lfo && expl.band[0].drive_db == old.band[0].drive_db,
+          "explicit lfo 0 preset == preset without the lfo keys");
     HsPreset bad_slope = old;
     bad_slope.slope = 99;
     hs_preset_clamp(&bad_slope);
@@ -1114,6 +1639,15 @@ static void test_preset_roundtrip(void)
     remove(path);
     check(ok && bogus.stereo == HS_STEREO_LR,
           "unknown stereo value parses as lr");
+    f = fopen(path, "w");
+    if (f) {
+        fputs("lfo_shape = wobbly\nband = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0\n", f);
+        fclose(f);
+    }
+    ok = hs_preset_parse_file(path, &bogus, err, sizeof(err)) == 0;
+    remove(path);
+    check(ok && bogus.lfo_shape == HS_LFO_SINE,
+          "unknown lfo_shape value parses as sine");
 }
 
 int main(void)
@@ -1128,6 +1662,7 @@ int main(void)
     printf("== aliasing\n");    test_alias();
     printf("== feedback\n");    test_feedback();
     printf("== dynamics\n");    test_dynamics();
+    printf("== lfo\n");         test_lfo();
     printf("== presets\n");     test_preset_roundtrip();
     printf("== stability\n");   test_stability();
     printf(fails ? "\n%d FAILED\n" : "\nall checks passed\n", fails);

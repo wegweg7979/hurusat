@@ -10,17 +10,35 @@
 #include <string.h>
 #include <unistd.h>
 
-#define HS_SHARED_MAGIC_LEGACY 0x48535534u /* "HSU4" */
+#define HS_SHARED_MAGIC_LEGACY 0x48535535u /* "HSU5" */
 
-/* HsPreset as of HSU4 (before the stereo field); HsBandParam is unchanged. */
+/* HsBandParam / HsPreset as of HSU5 (before the LFO fields). */
+typedef struct {
+    int style;
+    float drive_db;
+    float mix;
+    float bass_db;
+    float mid_db;
+    float treble_db;
+    float pres_db;
+    float level_db;
+    float feedback;
+    float fb_freq_hz;
+    float dyn;
+    float dyn_thresh_db;
+    float dyn_attack_ms;
+    float dyn_release_ms;
+} LegacyHsBandParam;
+
 typedef struct {
     int bands;
     float cross_hz[HS_MAX_SPLITS];
     int oversample;
     int slope;
+    int stereo;
     float output_db;
     int solo;
-    HsBandParam band[HS_MAX_BANDS];
+    LegacyHsBandParam band[HS_MAX_BANDS];
 } LegacyHsPreset;
 
 typedef struct {
@@ -59,15 +77,34 @@ static void hs_migrate_legacy(HsShared *sh, const LegacyHsShared *old)
     sh->schema = HS_SCHEMA;
     sh->fs = src.fs;
     sh->seq = src.seq;
-    hs_preset_default(&sh->preset); /* supplies stereo = lr for the old layout */
+    /* defaults supply the LFO fields (rate 1.0, sine, per-band lfo 0) */
+    hs_preset_default(&sh->preset);
     sh->preset.bands = src.preset.bands;
     memcpy(sh->preset.cross_hz, src.preset.cross_hz, sizeof(sh->preset.cross_hz));
     sh->preset.oversample = src.preset.oversample;
     sh->preset.slope = src.preset.slope;
-    sh->preset.stereo = HS_STEREO_LR;
+    sh->preset.stereo = src.preset.stereo;
     sh->preset.output_db = src.preset.output_db;
     sh->preset.solo = src.preset.solo;
-    memcpy(sh->preset.band, src.preset.band, sizeof(sh->preset.band));
+    for (int b = 0; b < HS_MAX_BANDS; ++b) {
+        const LegacyHsBandParam *lb = &src.preset.band[b];
+        HsBandParam *bp = &sh->preset.band[b];
+        bp->style = lb->style;
+        bp->drive_db = lb->drive_db;
+        bp->mix = lb->mix;
+        bp->bass_db = lb->bass_db;
+        bp->mid_db = lb->mid_db;
+        bp->treble_db = lb->treble_db;
+        bp->pres_db = lb->pres_db;
+        bp->level_db = lb->level_db;
+        bp->feedback = lb->feedback;
+        bp->fb_freq_hz = lb->fb_freq_hz;
+        bp->dyn = lb->dyn;
+        bp->dyn_thresh_db = lb->dyn_thresh_db;
+        bp->dyn_attack_ms = lb->dyn_attack_ms;
+        bp->dyn_release_ms = lb->dyn_release_ms;
+        bp->lfo = 0.0f;
+    }
     sh->pseq = src.pseq;
     sh->running = src.running;
     sh->bypassed = src.bypassed;

@@ -26,7 +26,8 @@ pair is M/S instead of L/R, see **Stereo mode** below):
 
 ```
 split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses)
-  -> per band: (+ feedback) -> drive gain -> oversampled waveshaper (halfband 95/31-tap)
+  -> per band: (+ feedback) -> drive gain (global LFO-modulated, see
+     Modulation) -> oversampled waveshaper (halfband 95/31-tap)
      -> DC blocker (20 Hz) -> tone stack (bass/mid/treble/presence biquads)
      -> level -> dry/wet mix -> dynamics gain (detector on the band input)
   -> sum -> output gain
@@ -76,6 +77,52 @@ split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses)
   (5–2000 ms) shape it. Measured: compression slope 0.095 for R = 10.5
   (= 1/R), gate reaches its −18 dB range at −50 dBFS and passes −6 dBFS
   untouched, release 200 ms takes 4× as long as 50 ms (550 ms vs 136 ms).
+- **Modulation** (global LFO → per-band drive): the preset header carries
+  `lfo_rate` (Hz, 0.05–20, default 1.0) and `lfo_shape`
+  (`sine|tri|saw|square`, default `sine`); each band carries an `lfo`
+  amount (−1..+1, default 0 = off). The effective drive of band *b* at any
+  moment is
+  `clamp(band.drive_db + band.lfo * 12.0 * lfo_value, 0, 36)` dB, and only
+  the drive is modulated: the shaper receives that effective drive as its
+  `drive_db`, so its normalisation/makeup follows exactly as after a static
+  drive change and levels stay roughly constant as the drive moves. With
+  phase `p` in cycles (p = 0 at reset, advancing `rate/fs` per sample),
+  `lfo_value` is exactly:
+  - sine: `sin(2πp)` (0 at p=0, +1 at ¼, 0 at ½, −1 at ¾)
+  - tri: `p < 0.5 ? -1+4p : 3-4p` (−1 at p=0, 0 at ¼, +1 at ½, 0 at ¾)
+  - saw: `2p-1` (−1 at p=0, 0 at ½, →+1 as p→1)
+  - square: `p < 0.5 ? +1 : -1` (+1 for the first half cycle)
+
+  The phase starts at 0 on `hs_init`/`hs_apply` and is a function of samples
+  processed since then (evaluated in closed form from the global sample
+  index, re-anchored only when the rate changes): `hs_process` aligns its
+  64-sample control blocks to the global sample count, so arbitrary host
+  block sizes give the same
+  render. Per block the effective drive (and the drive gain derived from
+  it with one `powf` per band per boundary — no new `powf` per sample) is
+  evaluated at the block boundaries and linearly interpolated per sample,
+  so there is no zipper; a saw wrap or square step inside a block ramps
+  across that one 64-sample block. In the live (`hs_apply_rt`) path the
+  per-band amounts and the rate blend like drive (~10 ms) and the shape
+  switches instantly like style; the phase is never reset by control
+  changes or topology switches there (a direct `hs_apply` restarts it at
+  0). Measured on band 0 `tube_juicy`, drive 12 dB, lfo +1, 1 kHz at
+  −12 dBFS in 25 ms windows over 1 s: at 2 Hz sine the window THD runs
+  30.25, 33.48, 35.06, 35.52 (= peak, phase ¼, eff. drive 24 dB; static
+  24 dB reference 35.55 %), 35.11, 33.64, … down to 8.95 % (= trough,
+  phase ¾, eff. drive 0 dB) — peak/trough ×3.97, and the DFT of the window
+  sequence is dominated by bin 2 (2 Hz, magnitude 271.9 vs 10.4 at bin 4
+  and 4.0 at bin 6). A negative amount swaps peak and trough half a period
+  later; 4 Hz moves the dominant bin to 4 (266.5 vs 0.002 at bin 2).
+  Square gives two flat plateaus (35.55 % high, 8.90 % low, the straddling
+  windows at 24.90 %/22.21 %, DFT bin6/bin2 = 0.311 vs sine's 0.015);
+  triangle peaks at phase ½ (35.11 % vs static 35.55 %), where sine is
+  back near its mean (win 3: tri 20.90 % vs sine 35.52 %); saw climbs
+  11.10 % → 34.60 % across the cycle and falls off the wrap cliff
+  (34.60 % → 23.63 % → 9.99 %), passing through the static 12 dB value at
+  phase ½ (20.99 % vs 21.06 %). With every amount at 0 (or an old preset
+  without the keys) the path is bit-identical to the build before this
+  feature existed.
 - **Mix** uses a fractional delay on the dry band matched to the oversampler's
   exact latency (47 / 54.5 / 58.25 samples at 2× / 4× / 8×), so dry+wet does
   not comb and the level is identical across oversampling factors.
@@ -97,8 +144,8 @@ split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses)
   crossover and per-band states are dropped so no stale L/R history
   rings into the M/S tree) and settles onto the new mode's render.
 
-Not yet (next stages): linear-phase options, modulation
-(LFO/EG/EF/matrix). Status: ~21 % of one core for 6 bands at 8× realtime on
+Not yet (next stages): linear-phase options, the rest of modulation
+(envelopes/expression follower/matrix). Status: ~21 % of one core for 6 bands at 8× realtime on
 this machine (halfband filtering dominates); dynamics on all 6 bands at 8×
 measured 20.8 → 21.8 % — the `log10f`/`powf` in the detector is small next to
 the halfband work.
@@ -214,25 +261,32 @@ hurusat-gui --source song.wav --play
 oversample = 4
 slope = 24
 stereo = lr
+lfo_rate = 1.0
+lfo_shape = sine
 output = 0.0
 cross = 150 600 2500
 band = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0
        style      drive mix bass mid treble pres level
-       [feedback fb_freq dyn dyn_thresh dyn_att dyn_rel]   # optional tail
+       [feedback fb_freq dyn dyn_thresh dyn_att dyn_rel lfo]   # optional tail
 ```
 
-The six optional tail fields default to `0 1200 0 -24 5 120` when omitted, so
-older 8-field lines keep loading with feedback and dynamics off.
-`hs_preset_print` always writes all 14 fields. The `slope` line is optional
+The seven optional tail fields default to `0 1200 0 -24 5 120 0` when omitted, so
+older 8-field and 14-field lines keep loading with feedback, dynamics and
+the LFO amount off. `hs_preset_print` always writes all 15 fields. The
+`lfo_rate`/`lfo_shape` lines are optional too: files without them (or with
+an unknown shape) load as 1.0 Hz sine, out-of-range rates clamp to
+0.05–20 Hz, `hs_preset_print` always writes both lines, and the shared-file
+schema is HSU6 (schema 5; HSU5 files migrate with rate 1.0, sine and
+per-band lfo 0). The `slope` line is optional
 too: preset files without it load as 24 dB/oct, and invalid slopes clamp to 24.
 The `stereo` line is optional likewise: files without it (or with an unknown
-value) load as `lr`, `hs_preset_print` always writes it, and the shared-file
-schema is HSU5 (schema 4; HSU4 files migrate with `stereo = lr`).
+value) load as `lr`, and `hs_preset_print` always writes it.
 
 CLI overrides apply to band 0: `--style --drive --mix --tone b,m,t,p --level
---feedback --fb-freq --dynamics --dyn-thresh --dyn-att --dyn-rel`,
+--feedback --fb-freq --dynamics --dyn-thresh --dyn-att --dyn-rel --lfo`,
 plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48
---stereo lr|ms --solo N --output dB`.
+--stereo lr|ms --lfo-rate HZ --lfo-shape sine|tri|saw|square
+--solo N --output dB`.
 
 ## Verification (`bin/sat-check`)
 
@@ -282,10 +336,38 @@ plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48
   −50 dBFS by its −18 dB range and leaves −6 dBFS at 0.00 dB; release recovery
   time 136 ms (50 ms) vs 550 ms (200 ms), ratio 4×; attack 1 ms vs 40 ms
   differs by 11.8 dB at 20–50 ms
-- preset round-trip incl. all 6 feedback/dynamics fields, `slope`
-  (48 dB/oct) and `stereo` (ms), and old 8-field band lines /
-  slope-less / stereo-less files parse with feedback and dynamics off,
-  slope 24 and stereo lr (invalid slope/stereo values clamp likewise)
+- LFO → drive (band 0 `tube_juicy`, drive 12 dB, lfo +1, 1 kHz at −12 dBFS,
+  THD measured in 25 ms windows over 1 s, see **Modulation**): sine 2 Hz
+  window THD sequence 30.25, 33.48, 35.06, 35.52, 35.11, 33.64, 30.58,
+  25.91, 21.24, 17.59, 14.21, 11.37, 9.60, 8.95, 9.40, 10.98, 13.70, 17.10,
+  20.80, 25.45 (then repeats) — peak/trough 35.52/8.95 % = ×3.97, DFT of
+  the window sequence dominated by bin 2 (2 Hz, 271.9 vs 10.4 bin 4, 4.0
+  bin 6, ~0 bin 1/3); lfo −1 swaps peak (window 13) and trough (3); 4 Hz
+  moves the dominant bin to 4 (266.5 vs 0.002 at bin 2, half the period).
+  At known phases the measured window THD matches the static reference at
+  the effective drive (sine phase ¼: 35.52 % vs static 24 dB 35.55 %;
+  square plateaus 35.55 %/8.90 % vs static 24/0 dB 35.55 %/8.90 %, DFT
+  bin6/bin2 0.311; tri phase ½: 35.11 % vs 35.55 %, and tri at phase ¼ is
+  20.90 % vs sine's 35.52 %; saw phase ½: 20.99 % vs static 12 dB 21.06 %,
+  saw climbs 11.10 % → 34.60 % then 23.63 % → 9.99 % across the wrap).
+  Chunk-size invariance: 64-frame chunks and 37-frame chunks both match a
+  single-call render with max diff 0, for square steps as well as sine.
+  Explicit lfo 0 (any rate/shape) is
+  bit-identical to no modulation; both stereo channels oscillate (quiet
+  R at −24 dBFS: 21.00/2.40 % = ×8.74); at drive 36 with lfo ±1 (effective
+  drive clamped 24–36 dB) the output stays finite (peak 0.32), and a
+  4-band tri LFO runs finite on every slope in lr and ms (peak 2.12). The
+  smoothing check's live lfo 1.0 → 0 case steps 0.057 instantly vs 0.0122
+  blended (ratio 0.21) and settles to the same level. The default
+  (all amounts 0 / old presets) path is bit-identical to the pre-LFO build
+  (all harness numbers above unchanged, warm/full raw renders keep their
+  sha256)
+- preset round-trip incl. all 6 feedback/dynamics fields, the per-band
+  `lfo` 15th field, `lfo_rate`/`lfo_shape` header keys (2.5 Hz saw), `slope`
+  (48 dB/oct) and `stereo` (ms), print writing 15 band fields, and old
+  8-field / 14-field band lines / slope-less / stereo-less / lfo-less files
+  parse with feedback, dynamics and lfo off, slope 24, stereo lr and
+  1.0 Hz sine (invalid slope/stereo/lfo values clamp likewise)
 
 CLI checks cover preset parsing, `--raw`, and an ffmpeg wav→wav round-trip.
 

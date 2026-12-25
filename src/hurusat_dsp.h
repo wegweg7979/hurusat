@@ -54,10 +54,20 @@ typedef struct {
     float dyn_thresh_db;  /* -60..0 dBFS envelope threshold */
     float dyn_attack_ms;  /* 0.5..100 */
     float dyn_release_ms; /* 5..2000 */
+    /* per-band LFO amount: how much the global LFO modulates this band's
+     * drive, added as lfo * 12 dB * lfo_value (clamped to 0..36 dB) */
+    float lfo;            /* -1..+1 (0 = off) */
 } HsBandParam;
 
 #define HS_STEREO_LR 0  /* channels run as L/R (default, existing behaviour) */
 #define HS_STEREO_MS 1  /* channels run as mid/side: M = (L+R)/2, S = (L-R)/2 */
+
+typedef enum {
+    HS_LFO_SINE = 0,    /* sin(2*pi*p) */
+    HS_LFO_TRI,         /* p < 0.5 ? -1+4p : 3-4p */
+    HS_LFO_SAW,         /* 2p-1 */
+    HS_LFO_SQUARE       /* p < 0.5 ? +1 : -1 */
+} HsLfoShape;
 
 typedef struct {
     int bands;                     /* 1..6 */
@@ -65,6 +75,8 @@ typedef struct {
     int oversample;                /* 1, 2, 4 or 8 */
     int slope;                     /* crossover slope dB/oct: 12, 24 or 48 */
     int stereo;                    /* HS_STEREO_LR or HS_STEREO_MS */
+    float lfo_rate;                /* LFO rate in Hz, 0.05..20 */
+    int lfo_shape;                 /* HsLfoShape */
     float output_db;               /* -60..+18 */
     int solo;                      /* -1 none, else band index */
     HsBandParam band[HS_MAX_BANDS];
@@ -148,17 +160,34 @@ typedef struct {
     float dyn_thresh[HS_MAX_BANDS];
     float dyn_att[HS_MAX_BANDS];       /* one-pole coefficients */
     float dyn_rel[HS_MAX_BANDS];
+    /* Global LFO phase: cycles at lfo_pos (samples since reset) and the
+     * sample index itself. lfo_pos is zeroed by hs_init/hs_apply and is a
+     * pure function of samples processed since then (for a fixed rate);
+     * hs_apply_rt never resets it, including topology re-applies. The
+     * phase at any sample index is evaluated in closed form from the
+     * anchor (the sample index/phase/rate at the last rate change), so
+     * boundary values are identical for every host chunking. */
+    unsigned long long lfo_pos;
+    double lfo_phase;
+    unsigned long long lfo_anchor_pos;
+    double lfo_anchor_phase;
+    float lfo_anchor_rate;
     HsBandCh bch[HS_MAX_BANDS][HS_MAX_CH];
 } HsState;
 
 /* ---- lifecycle ---------------------------------------------------------- */
 
 int  hs_init(HsState *s, int fs, int ch);
+/* Apply a preset instantly and restart the global LFO phase at 0 (the
+ * usual hs_init + hs_apply setup therefore starts the LFO at phase 0). */
 void hs_apply(HsState *s, const HsPreset *p);
 /* Same as hs_apply but smooths preset changes: topology (style/bands/oversample/
  * slope/stereo/solo/per-band style) applies instantly; other parameters blend over ~10 ms
- * and tone/crossover/feedback coefficients slew over ~5 ms. The first call
- * after init applies instantly, matching the CLI/harness. */
+ * and tone/crossover/feedback coefficients slew over ~5 ms (per-band lfo
+ * amounts and lfo_rate blend like drive; lfo_shape switches instantly, like
+ * style). The first call after init applies instantly, matching the
+ * CLI/harness. The LFO phase is never reset by this path, topology
+ * switches included. */
 void hs_apply_rt(HsState *s, const HsPreset *p);
 /* Process `frames` interleaved frames in place. */
 void hs_process(HsState *s, float *buf, int frames);

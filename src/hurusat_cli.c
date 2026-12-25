@@ -18,6 +18,7 @@
  *   --solo N    --rate HZ
  *   --feedback 0..0.95  --fb-freq HZ  --dynamics -1..1
  *   --dyn-thresh DB  --dyn-att MS  --dyn-rel MS
+ *   --lfo -1..1  --lfo-rate HZ  --lfo-shape sine|tri|saw|square
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,9 @@ static void usage(FILE *out)
         "  --dyn-thresh DB    band 0 dynamics threshold (-60..0)\n"
         "  --dyn-att MS       band 0 dynamics attack (0.5..100)\n"
         "  --dyn-rel MS       band 0 dynamics release (5..2000)\n"
+        "  --lfo AMOUNT       band 0 LFO drive amount (-1..1, 0 = off)\n"
+        "  --lfo-rate HZ      global LFO rate (0.05..20)\n"
+        "  --lfo-shape NAME   global LFO shape: sine|tri|saw|square (default sine)\n"
         "  --output DB        output gain (dB)\n"
         "  --cross f1,f2,..   crossover frequencies between bands\n"
         "  --oversample N     1, 2, 4 or 8\n"
@@ -288,6 +292,16 @@ int main(int argc, char *argv[])
             p.band[0].dyn_attack_ms = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--dyn-rel") && i + 1 < argc) {
             p.band[0].dyn_release_ms = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--lfo") && i + 1 < argc) {
+            p.band[0].lfo = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--lfo-rate") && i + 1 < argc) {
+            p.lfo_rate = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--lfo-shape") && i + 1 < argc) {
+            const char *s = argv[++i];
+            p.lfo_shape = !strcmp(s, "tri") ? HS_LFO_TRI
+                        : !strcmp(s, "saw") ? HS_LFO_SAW
+                        : !strcmp(s, "square") ? HS_LFO_SQUARE
+                                               : HS_LFO_SINE;
         } else if (!strcmp(argv[i], "--output") && i + 1 < argc) {
             p.output_db = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--solo") && i + 1 < argc) {
