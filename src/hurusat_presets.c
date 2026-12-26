@@ -23,6 +23,8 @@ void hs_preset_default(HsPreset *p)
     p->linear_phase = HS_LINEAR_PHASE_OFF;
     p->lfo_rate = 1.0f;
     p->lfo_shape = HS_LFO_SINE;
+    p->ef_attack_ms = 10.0f;
+    p->ef_release_ms = 150.0f;
     p->output_db = 0.0f;
     p->solo = -1;
     for (int i = 0; i < HS_MAX_SPLITS; ++i) p->cross_hz[i] = 0.0f;
@@ -48,6 +50,7 @@ void hs_preset_default(HsPreset *p)
         bp->dyn_attack_ms = 5.0f;
         bp->dyn_release_ms = 120.0f;
         bp->lfo = 0.0f;
+        bp->ef = 0.0f;
     }
 }
 
@@ -67,6 +70,8 @@ void hs_preset_clamp(HsPreset *p)
     p->lfo_rate = clampf(p->lfo_rate, 0.05f, 20.0f);
     if (p->lfo_shape < HS_LFO_SINE || p->lfo_shape > HS_LFO_SQUARE)
         p->lfo_shape = HS_LFO_SINE;
+    p->ef_attack_ms = clampf(p->ef_attack_ms, 0.5f, 100.0f);
+    p->ef_release_ms = clampf(p->ef_release_ms, 1.0f, 2000.0f);
     p->output_db = clampf(p->output_db, -60.0f, 18.0f);
     if (p->solo < -1 || p->solo >= p->bands) p->solo = -1;
     float prev = 20.0f;
@@ -94,6 +99,7 @@ void hs_preset_clamp(HsPreset *p)
         bp->dyn_attack_ms = clampf(bp->dyn_attack_ms, 0.5f, 100.0f);
         bp->dyn_release_ms = clampf(bp->dyn_release_ms, 5.0f, 2000.0f);
         bp->lfo = clampf(bp->lfo, -1.0f, 1.0f);
+        bp->ef = clampf(bp->ef, -1.0f, 1.0f);
     }
 }
 
@@ -161,6 +167,10 @@ int hs_preset_parse_file(const char *path, HsPreset *p, char *err, size_t errn)
                          : !strcmp(val, "saw") ? HS_LFO_SAW
                          : !strcmp(val, "square") ? HS_LFO_SQUARE
                                                   : HS_LFO_SINE;
+        } else if (!strcmp(key, "ef_attack_ms")) {
+            p->ef_attack_ms = (float)atof(val);
+        } else if (!strcmp(key, "ef_release_ms")) {
+            p->ef_release_ms = (float)atof(val);
         } else if (!strcmp(key, "output")) {
             p->output_db = (float)atof(val);
         } else if (!strcmp(key, "solo")) {
@@ -175,12 +185,12 @@ int hs_preset_parse_file(const char *path, HsPreset *p, char *err, size_t errn)
             char st[64];
             float d = 6, m = 1, ba = 0, mi = 0, tr = 0, pr = 0, lv = 0;
             /* optional extension fields:
-             * feedback fb_freq dyn thresh att rel lfo */
-            float fb = 0, fbf = 1200, dy = 0, dt = -24, da = 5, dr = 120, lf = 0;
+             * feedback fb_freq dyn thresh att rel lfo ef */
+            float fb = 0, fbf = 1200, dy = 0, dt = -24, da = 5, dr = 120, lf = 0, ef = 0;
             int got = sscanf(val,
-                             "%63s %f %f %f %f %f %f %f %f %f %f %f %f %f %f",
+                             "%63s %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f",
                              st, &d, &m, &ba, &mi, &tr, &pr, &lv,
-                             &fb, &fbf, &dy, &dt, &da, &dr, &lf);
+                             &fb, &fbf, &dy, &dt, &da, &dr, &lf, &ef);
             if (got < 1) {
                 if (err) snprintf(err, errn, "%s:%d: band needs a style", path, lineno);
                 fclose(f);
@@ -208,6 +218,7 @@ int hs_preset_parse_file(const char *path, HsPreset *p, char *err, size_t errn)
             bp->dyn_attack_ms = da;
             bp->dyn_release_ms = dr;
             bp->lfo = lf;
+            bp->ef = ef;
         } else {
             if (err) snprintf(err, errn, "%s:%d: unknown key '%s'", path, lineno, key);
             fclose(f);
@@ -240,6 +251,17 @@ int hs_preset_path(const char *name, char *buf, size_t n)
     return -1;
 }
 
+/* "%.3f" with trailing zeros trimmed (1.0, 2.5, 0.05, 150) */
+static void fmt_trim3(char *buf, size_t n, float v)
+{
+    snprintf(buf, n, "%.3f", (double)v);
+    char *dot = strchr(buf, '.');
+    if (dot) {
+        char *e = buf + strlen(buf) - 1;
+        while (e > dot + 1 && *e == '0') *e-- = 0;
+    }
+}
+
 void hs_preset_print(const HsPreset *p, void (*out)(const char *line, void *ud),
                      void *ud)
 {
@@ -254,21 +276,21 @@ void hs_preset_print(const HsPreset *p, void (*out)(const char *line, void *ud),
     snprintf(line, sizeof(line), "linear_phase = %s",
              p->linear_phase == HS_LINEAR_PHASE_ON ? "on" : "off");
     out(line, ud);
-    /* lfo_rate rounds to 3 decimals, trailing zeros trimmed (1.0, 2.5, 0.05) */
-    char rate[32];
-    snprintf(rate, sizeof(rate), "%.3f", (double)p->lfo_rate);
-    char *dot = strchr(rate, '.');
-    if (dot) {
-        char *e = rate + strlen(rate) - 1;
-        while (e > dot + 1 && *e == '0') *e-- = 0;
-    }
-    snprintf(line, sizeof(line), "lfo_rate = %s", rate);
+    char num[32];
+    fmt_trim3(num, sizeof(num), p->lfo_rate);
+    snprintf(line, sizeof(line), "lfo_rate = %s", num);
     out(line, ud);
     snprintf(line, sizeof(line), "lfo_shape = %s",
              p->lfo_shape == HS_LFO_TRI    ? "tri"
              : p->lfo_shape == HS_LFO_SAW     ? "saw"
              : p->lfo_shape == HS_LFO_SQUARE ? "square"
                                              : "sine");
+    out(line, ud);
+    fmt_trim3(num, sizeof(num), p->ef_attack_ms);
+    snprintf(line, sizeof(line), "ef_attack_ms = %s", num);
+    out(line, ud);
+    fmt_trim3(num, sizeof(num), p->ef_release_ms);
+    snprintf(line, sizeof(line), "ef_release_ms = %s", num);
     out(line, ud);
     snprintf(line, sizeof(line), "output = %.1f", p->output_db);
     out(line, ud);
@@ -287,11 +309,11 @@ void hs_preset_print(const HsPreset *p, void (*out)(const char *line, void *ud),
         const HsBandParam *bp = &p->band[b];
         snprintf(line, sizeof(line),
                  "band = %s %.1f %.2f %.1f %.1f %.1f %.1f %.1f "
-                 "%.3f %.0f %.2f %.1f %.1f %.1f %.2f",
+                 "%.3f %.0f %.2f %.1f %.1f %.1f %.2f %.2f",
                  hs_style_name(bp->style), bp->drive_db, bp->mix, bp->bass_db,
                  bp->mid_db, bp->treble_db, bp->pres_db, bp->level_db,
                  bp->feedback, bp->fb_freq_hz, bp->dyn, bp->dyn_thresh_db,
-                 bp->dyn_attack_ms, bp->dyn_release_ms, bp->lfo);
+                 bp->dyn_attack_ms, bp->dyn_release_ms, bp->lfo, bp->ef);
         out(line, ud);
     }
 }

@@ -44,6 +44,7 @@ static void base_preset(HsPreset *p, HsStyle style)
         bp->dyn_attack_ms = 5.0f;
         bp->dyn_release_ms = 120.0f;
         bp->lfo = 0.0f;
+        bp->ef = 0.0f;
     }
 }
 
@@ -229,6 +230,21 @@ int main(void)
     l0.band[0].lfo = 1.0f;
     l1.band[0].lfo = 0.0f;
     fails += !check_case("band 0 lfo 1.0 -> 0", &l0, &l1, 1, 0.5);
+
+    /* 7. live EF amount engagement: the envelope has been tracking the
+     * band input all along (band 0 sees most of the 100 Hz tone at 0.10
+     * peak -> ef_value ~0.67 once settled), so switching ef 0 -> 1 at
+     * drive 12 raises the effective drive by ~8 dB in one step on the
+     * instant path, while the rt path blends the amount (and with it
+     * the effective drive) over ~10 ms. Both settle to the same render. */
+    HsPreset e0, e1;
+    base_preset(&e0, HS_TUBE_JUICY);
+    e1 = e0;
+    e0.band[0].drive_db = 12.0f;
+    e1.band[0].drive_db = 12.0f;
+    e0.band[0].ef = 0.0f;
+    e1.band[0].ef = 1.0f;
+    fails += !check_case("band 0 ef 0 -> 1.0", &e0, &e1, 1, 0.5);
 
     printf("\n%s (%d failure%s)\n", fails ? "HS SMOOTH CHECK FAILED" : "all hurusat smoothing checks passed",
            fails, fails == 1 ? "" : "s");

@@ -58,6 +58,11 @@ typedef struct {
     /* per-band LFO amount: how much the global LFO modulates this band's
      * drive, added as lfo * 12 dB * lfo_value (clamped to 0..36 dB) */
     float lfo;            /* -1..+1 (0 = off) */
+    /* per-band envelope-follower amount: how much this band's input peak
+     * envelope (mapped to 0..1 over -60..0 dBFS) modulates its drive, added
+     * as ef * 12 dB * ef_value next to the LFO term (same clamp; see
+     * hs_process_chunk) */
+    float ef;             /* -1..+1 (0 = off) */
 } HsBandParam;
 
 #define HS_STEREO_LR 0  /* channels run as L/R (default, existing behaviour) */
@@ -82,6 +87,8 @@ typedef struct {
     int linear_phase;              /* HS_LINEAR_PHASE_OFF (default) or _ON */
     float lfo_rate;                /* LFO rate in Hz, 0.05..20 */
     int lfo_shape;                 /* HsLfoShape */
+    float ef_attack_ms;            /* EF attack time, 0.5..100 (default 10) */
+    float ef_release_ms;           /* EF release time, 1..2000 (default 150) */
     float output_db;               /* -60..+18 */
     int solo;                      /* -1 none, else band index */
     HsBandParam band[HS_MAX_BANDS];
@@ -147,6 +154,9 @@ typedef struct {
     HsBqSf fb_filt;           /* bandpass state of the feedback loop */
     float fb_sig;             /* filtered band output fed back next sample */
     float dyn_env;            /* peak envelope of the band input (linear) */
+    float ef_env;             /* EF peak envelope of the band input, linear;
+                               * tracked every sample (pre-feedback), reset
+                               * with the other band states */
 } HsBandCh;
 
 typedef struct {
@@ -198,6 +208,23 @@ typedef struct {
     float dyn_thresh[HS_MAX_BANDS];
     float dyn_att[HS_MAX_BANDS];       /* one-pole coefficients */
     float dyn_rel[HS_MAX_BANDS];
+    /* Envelope-follower coefficients and the current 64-sample control
+     * block's boundary drive values (per band, per channel). The EF term
+     * is evaluated only at grid boundaries (one log10f + powf per band per
+     * channel per boundary) and linearly interpolated across the block
+     * that follows, exactly like the LFO's drive values; the envelope
+     * itself runs per sample. ef_mod_block is the global grid-block index
+     * ef_drv0/1 describe (ULLONG_MAX = none computed yet, e.g. right after
+     * an apply); ef_prev_value is the ef_value mapped from the envelope at
+     * the previous grid boundary, the interpolation start of the current
+     * block's EF term. */
+    float ef_att[HS_MAX_BANDS];        /* one-pole coefficients */
+    float ef_rel[HS_MAX_BANDS];
+    float ef_prev_value[HS_MAX_BANDS][HS_MAX_CH];
+    int ef_prev_valid[HS_MAX_BANDS][HS_MAX_CH];
+    float ef_drv0[HS_MAX_BANDS][HS_MAX_CH], ef_drv1[HS_MAX_BANDS][HS_MAX_CH];
+    float ef_eff0[HS_MAX_BANDS][HS_MAX_CH], ef_eff1[HS_MAX_BANDS][HS_MAX_CH];
+    unsigned long long ef_mod_block;
     /* Global LFO phase: cycles at lfo_pos (samples since reset) and the
      * sample index itself. lfo_pos is zeroed by hs_init/hs_apply and is a
      * pure function of samples processed since then (for a fixed rate);
@@ -223,7 +250,8 @@ void hs_apply(HsState *s, const HsPreset *p);
  * slope/stereo/linear_phase/solo/per-band style, and crossover frequencies
  * while linear_phase is on) applies instantly; other parameters blend over ~10 ms
  * and tone/crossover/feedback coefficients slew over ~5 ms (per-band lfo
- * amounts and lfo_rate blend like drive; lfo_shape switches instantly, like
+ * and ef amounts and lfo_rate blend like drive; ef_attack_ms/ef_release_ms
+ * blend like the dynamics times; lfo_shape switches instantly, like
  * style). The first call after init applies instantly, matching the
  * CLI/harness. The LFO phase is never reset by this path, topology
  * switches included. */

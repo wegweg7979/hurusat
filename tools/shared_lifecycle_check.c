@@ -13,7 +13,7 @@
     fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
     fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
 
-/* HsBandParam / HsPreset as of HSU6 (schema 5, before linear_phase). */
+/* HsBandParam / HsPreset as of HSU7 (schema 6, before the ef fields). */
 typedef struct {
     int style;
     float drive_db;
@@ -38,6 +38,7 @@ typedef struct {
     int oversample;
     int slope;
     int stereo;
+    int linear_phase;
     float lfo_rate;
     int lfo_shape;
     float output_db;
@@ -66,14 +67,15 @@ static int write_legacy(const char *path)
     if (fd < 0) return -1;
     LegacyHs old;
     memset(&old, 0, sizeof(old));
-    old.magic = 0x48535536u; /* HSU6 */
+    old.magic = 0x48535537u; /* HSU7 */
     old.fs = 48000;
-    old.schema = 5;
+    old.schema = 6;
     old.seq = 11;
     old.preset.bands = 2;
     old.preset.oversample = 2;
     old.preset.slope = 48;
     old.preset.stereo = HS_STEREO_MS;
+    old.preset.linear_phase = HS_LINEAR_PHASE_ON;
     old.preset.lfo_rate = 2.5f;
     old.preset.lfo_shape = HS_LFO_TRI;
     old.preset.output_db = -3.0f;
@@ -135,7 +137,7 @@ static int backup_is_legacy(const char *bak)
     ssize_t n = read(fd, &old, sizeof(old));
     close(fd);
     if (n != (ssize_t)sizeof(old)) return 0;
-    return old.magic == 0x48535536u && old.preset.bands == 2
+    return old.magic == 0x48535537u && old.preset.bands == 2
         && old.preset.oversample == 2 && old.preset.slope == 48
         && old.preset.stereo == HS_STEREO_MS
         && old.preset.band[0].feedback == 0.37f
@@ -173,8 +175,14 @@ int main(void)
         CHECK(sh->preset.band[0].lfo == 0.33f && sh->preset.band[1].lfo == -0.25f,
               "band lfo migrated (%.3f/%.3f)",
               sh->preset.band[0].lfo, sh->preset.band[1].lfo);
-        CHECK(sh->preset.linear_phase == HS_LINEAR_PHASE_OFF,
-              "linear_phase defaults to off after migrate (%d)", sh->preset.linear_phase);
+        CHECK(sh->preset.linear_phase == HS_LINEAR_PHASE_ON,
+              "linear_phase migrated (%d)", sh->preset.linear_phase);
+        CHECK(sh->preset.band[0].ef == 0.0f && sh->preset.band[1].ef == 0.0f,
+              "ef amounts default to 0 after migrate (%.2f/%.2f)",
+              sh->preset.band[0].ef, sh->preset.band[1].ef);
+        CHECK(sh->preset.ef_attack_ms == 10.0f && sh->preset.ef_release_ms == 150.0f,
+              "ef times default to 10/150 ms after migrate (%.1f/%.1f)",
+              sh->preset.ef_attack_ms, sh->preset.ef_release_ms);
         CHECK(sh->seq == 11, "seq not migrated (%u)", sh->seq);
         CHECK(sh->frames == 555001, "frames not migrated (%llu)", sh->frames);
         CHECK(sh->running == 1, "running not migrated (%d)", sh->running);

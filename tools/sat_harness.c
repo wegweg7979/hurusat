@@ -1942,6 +1942,395 @@ static void collect_line(const char *line, void *ud)
     strcat(c->buf, "\n");
 }
 
+/* ---- envelope follower -> drive ------------------------------------------ */
+
+static HsPreset ef_preset(float amt, float drive, float att_ms, float rel_ms)
+{
+    HsPreset p = base_preset(HS_TUBE_JUICY, drive, 4);
+    p.ef_attack_ms = att_ms;
+    p.ef_release_ms = rel_ms;
+    p.band[0].ef = amt;
+    return p;
+}
+
+/* ef_value mapping exactly as documented in hs_ef_value (test mirror). */
+static double ef_value_of(double env)
+{
+    double e = env > 1e-9 ? env : 1e-9;
+    double v = (20.0 * log10(e) + 60.0) / 60.0;
+    return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+}
+
+/* Steady-state THD (%) of a 1 kHz tone at amp_db in the last 25 ms window
+ * of a 1 s render; also reports the band-0 left envelope at the end. */
+static double ef_steady_thd(const HsPreset *p, double amp_db, double *env_out)
+{
+    float *buf = (float *)calloc((size_t)FS * 2, sizeof(float));
+    if (!buf) { perror("calloc"); exit(2); }
+    make_sine(buf, FS, 1000.0, amp_db);
+    HsState st;
+    setup(&st, p);
+    hs_process(&st, buf, FS);
+    if (env_out) *env_out = st.bch[0][0].ef_env;
+    double thd = window_thd(buf, FS - LFO_WIN, LFO_WIN, 0);
+    free(buf);
+    return thd;
+}
+
+static void test_ef(void)
+{
+    const double amp_m6 = pow(10.0, -6.0 / 20.0);
+    const double amp_m24 = pow(10.0, -24.0 / 20.0);
+
+    /* --- steady state: -12 dBFS, ef 1 -> ef_value 0.8 -> base+9.6 dB ---
+     * matches a static preset at that effective drive. */
+    {
+        double env = 0.0;
+        HsPreset p = ef_preset(1.0f, 6.0f, 10.0f, 150.0f);
+        double thd_ef = ef_steady_thd(&p, -12.0, &env);
+        HsPreset q = ef_preset(0.0f, 15.6f, 10.0f, 150.0f);
+        double thd_st = ef_steady_thd(&q, -12.0, NULL);
+        double v = ef_value_of(env);
+        printf("     steady -12 dBFS ef1 (base 6): env %.4f (%.2f dBFS), "
+               "ef_value %.3f (theory 0.800), eff drive %.2f dB; "
+               "THD ef %.2f%% vs static 15.6 dB %.2f%% (ratio %.2f)\n",
+               env, 20.0 * log10(env + 1e-30), v, 6.0 + 12.0 * v,
+               thd_ef, thd_st, thd_ef / thd_st);
+        check(thd_ef / thd_st > 0.7 && thd_ef / thd_st < 1.4,
+              "EF steady state at -12 dBFS matches static drive base+0.8*12 dB");
+    }
+
+    /* --- level dependence: -6 -> 0.9 (+10.8 dB), -24 -> 0.6 (+7.2 dB) --- */
+    {
+        double env6 = 0.0, env24 = 0.0;
+        HsPreset p = ef_preset(1.0f, 6.0f, 10.0f, 150.0f);
+        double t6 = ef_steady_thd(&p, -6.0, &env6);
+        double t24 = ef_steady_thd(&p, -24.0, &env24);
+        HsPreset q6 = ef_preset(0.0f, 16.8f, 10.0f, 150.0f);
+        HsPreset q24 = ef_preset(0.0f, 13.2f, 10.0f, 150.0f);
+        double s6 = ef_steady_thd(&q6, -6.0, NULL);
+        double s24 = ef_steady_thd(&q24, -24.0, NULL);
+        printf("     level dep ef1 base6: -6 dBFS env %.3f ef_value %.3f "
+               "(theory 0.900) THD %.2f%% vs static16.8 %.2f%% (x%.2f); "
+               "-24 dBFS env %.3f ef_value %.3f (theory 0.600) THD %.2f%% "
+               "vs static13.2 %.2f%% (x%.2f)\n",
+               env6, ef_value_of(env6), t6, s6, t6 / s6,
+               env24, ef_value_of(env24), t24, s24, t24 / s24);
+        check(t6 > t24, "level dependence: THD at -6 dBFS exceeds -24 dBFS (ef +1)");
+        check(t6 / s6 > 0.7 && t6 / s6 < 1.4 && t24 / s24 > 0.6 && t24 / s24 < 1.5,
+              "level dependence: each level matches its static effective drive");
+    }
+
+    /* --- negative ef inverts: quiet gets the higher effective drive ---
+     * base 18: -24 dBFS -> 18-7.2 = 10.8 dB; -6 dBFS -> 18-10.8 = 7.2 dB. */
+    {
+        double env6 = 0.0, env24 = 0.0;
+        HsPreset p = ef_preset(-1.0f, 18.0f, 10.0f, 150.0f);
+        double t6 = ef_steady_thd(&p, -6.0, &env6);
+        double t24 = ef_steady_thd(&p, -24.0, &env24);
+        HsPreset q6 = ef_preset(0.0f, 7.2f, 10.0f, 150.0f);
+        HsPreset q24 = ef_preset(0.0f, 10.8f, 10.0f, 150.0f);
+        double s6 = ef_steady_thd(&q6, -6.0, NULL);
+        double s24 = ef_steady_thd(&q24, -24.0, NULL);
+        printf("     negative ef-1 base18: -6 dBFS eff %.1f dB (env %.3f) "
+               "THD %.2f%% vs static7.2 %.2f%% (x%.2f); -24 dBFS eff %.1f dB "
+               "(env %.3f) THD %.2f%% vs static10.8 %.2f%% (x%.2f)\n",
+               18.0 - 12.0 * ef_value_of(env6), env6, t6, s6, t6 / s6,
+               18.0 - 12.0 * ef_value_of(env24), env24, t24, s24, t24 / s24);
+        check(t6 / s6 > 0.6 && t6 / s6 < 1.5 && t24 / s24 > 0.6 && t24 / s24 < 1.5,
+              "negative ef: each level matches its (inverted) static effective drive");
+        check(18.0 - 12.0 * ef_value_of(env24) > 18.0 - 12.0 * ef_value_of(env6),
+              "negative ef: quiet tone keeps the higher effective drive");
+    }
+
+    /* --- step response, attack ---
+     * Silence, then a -6 dBFS burst. The linear envelope reaches 63% of
+     * the step at t = attack_ms (one-pole); the log-mapped ef_value and
+     * the window THD rise faster (the -60..0 dB window compresses the
+     * early rise). Both times are quoted. */
+    {
+        static const float atts[2] = { 40.0f, 10.0f };
+        double t63_att[2];
+        for (int run = 0; run < 2; ++run) {
+            const int lead = 4800, tone = 28800, total = lead + tone;
+            const int hop = 48; /* 1 ms */
+            float *buf = (float *)calloc((size_t)total * 2, sizeof(float));
+            if (!buf) { perror("calloc"); exit(2); }
+            for (int i = lead; i < total; ++i) {
+                float v = (float)(amp_m6 * sin(2.0 * M_PI * 1000.0 * (i - lead) / FS));
+                buf[2 * i] = v; buf[2 * i + 1] = v;
+            }
+            HsPreset p = ef_preset(1.0f, 6.0f, atts[run], 150.0f);
+            HsState st;
+            setup(&st, &p);
+            int nhop = total / hop;
+            double *envtr = (double *)malloc(sizeof(double) * nhop);
+            if (!envtr) { perror("malloc"); exit(2); }
+            for (int h = 0; h < nhop; ++h) {
+                hs_process(&st, buf + (size_t)h * hop * 2, hop);
+                envtr[h] = st.bch[0][0].ef_env;
+            }
+            int h0 = lead / hop;
+            double lvl63 = amp_m6 * (1.0 - exp(-1.0));
+            /* search only the tone segment of the trace */
+            double t63 = -1.0;
+            for (int i = h0 + 1; i < nhop; ++i) {
+                if (envtr[i - 1] < lvl63 && envtr[i] >= lvl63) {
+                    double f = (lvl63 - envtr[i - 1]) / (envtr[i] - envtr[i - 1] + 1e-30);
+                    t63 = (i - 1 - h0 + f) * (1000.0 * hop / FS);
+                    break;
+                }
+            }
+            /* 63% of the settled envelope: a peak follower driven by a
+             * sine settles below the sine peak (it only attacks near the
+             * peaks), so the settled value is the honest step size. */
+            double env_settled = envtr[nhop - 1];
+            double lvl63s = env_settled * (1.0 - exp(-1.0));
+            double t63s = -1.0;
+            for (int i = h0 + 1; i < nhop; ++i) {
+                if (envtr[i - 1] < lvl63s && envtr[i] >= lvl63s) {
+                    double f = (lvl63s - envtr[i - 1]) / (envtr[i] - envtr[i - 1] + 1e-30);
+                    t63s = (i - 1 - h0 + f) * (1000.0 * hop / FS);
+                    break;
+                }
+            }
+            t63_att[run] = t63s;
+            /* ef_value 63% time (of the settled 0.9) for comparison */
+            double *vtr = (double *)malloc(sizeof(double) * nhop);
+            if (!vtr) { perror("malloc"); exit(2); }
+            for (int h = 0; h < nhop; ++h) vtr[h] = ef_value_of(envtr[h]);
+            double t63v = -1.0;
+            for (int i = h0 + 1; i < nhop; ++i) {
+                if (vtr[i - 1] < 0.63 * 0.9 && vtr[i] >= 0.63 * 0.9) {
+                    double f = (0.63 * 0.9 - vtr[i - 1]) / (vtr[i] - vtr[i - 1] + 1e-30);
+                    t63v = (i - 1 - h0 + f) * (1000.0 * hop / FS);
+                    break;
+                }
+            }
+            printf("     attack %4.0f ms: env 63%% of settled at %.1f ms "
+                   "(63%% of peak %.1f ms); ef_value 63%% (of settled 0.9) "
+                   "at %.1f ms; settled env %.3f ef_value %.3f\n",
+                   (double)atts[run], t63s, t63, t63v, envtr[nhop - 1], vtr[nhop - 1]);
+            if (run == 0) {
+                printf("     attack THD curve every 20 ms (drive 6, ef 1, "
+                       "-6 dBFS burst): env/ef_value/eff_dB/THD%%");
+                for (int k = 0; k < 20; ++k) {
+                    int s = lead + k * 960;
+                    int h = (s + 960) / hop - 1;
+                    double ev = envtr[h];
+                    printf("\n       +%3d ms env %.3f efv %.3f eff %5.2f dB THD %6.2f",
+                           k * 20, ev, ef_value_of(ev), 6.0 + 12.0 * ef_value_of(ev),
+                           window_thd(buf, s, 960, 0));
+                }
+                printf("\n");
+            }
+            free(vtr);
+            free(envtr);
+            free(buf);
+        }
+        printf("     attack scaling: t63(40 ms) %.1f ms vs t63(10 ms) %.1f ms = x%.2f\n",
+               t63_att[0], t63_att[1], t63_att[1] > 0 ? t63_att[0] / t63_att[1] : 0.0);
+        check(t63_att[0] > 25.0 && t63_att[0] < 60.0,
+              "attack 40 ms: envelope 63% time tracks ef_attack_ms");
+        check(t63_att[1] > 5.0 && t63_att[1] < 20.0 &&
+              t63_att[0] / t63_att[1] > 2.5 && t63_att[0] / t63_att[1] < 6.0,
+              "attack 10 vs 40 ms: 63% times scale with ef_attack_ms");
+    }
+
+    /* --- step response, release ---
+     * Loud -6 dBFS settles the envelope, then a -24 dBFS probe: the
+     * envelope falls to 37% of the step at t = release_ms (150 ms). */
+    {
+        const int loud = 19200, quiet = FS, total = loud + quiet;
+        const int hop = 240; /* 5 ms */
+        float *buf = (float *)calloc((size_t)total * 2, sizeof(float));
+        if (!buf) { perror("calloc"); exit(2); }
+        for (int i = 0; i < total; ++i) {
+            double a = i < loud ? amp_m6 : amp_m24;
+            float v = (float)(a * sin(2.0 * M_PI * 1000.0 * i / FS));
+            buf[2 * i] = v; buf[2 * i + 1] = v;
+        }
+        HsPreset p = ef_preset(1.0f, 6.0f, 10.0f, 150.0f);
+        HsState st;
+        setup(&st, &p);
+        int nhop = total / hop;
+        double *frac = (double *)malloc(sizeof(double) * nhop);
+        if (!frac) { perror("malloc"); exit(2); }
+        double *envtr = (double *)malloc(sizeof(double) * nhop);
+        if (!envtr) { perror("malloc"); exit(2); }
+        for (int h = 0; h < nhop; ++h) {
+            hs_process(&st, buf + (size_t)h * hop * 2, hop);
+            double env = st.bch[0][0].ef_env;
+            envtr[h] = env;
+            frac[h] = (env - amp_m24) / (amp_m6 - amp_m24);
+        }
+        int h0 = loud / hop;
+        double t63 = -1.0;
+        for (int i = h0 + 1; i < nhop; ++i) {
+            if (frac[i - 1] > exp(-1.0) && frac[i] <= exp(-1.0)) {
+                double f = (exp(-1.0) - frac[i - 1]) / (frac[i] - frac[i - 1] + 1e-30);
+                t63 = (i - 1 - h0 + f) * (1000.0 * hop / FS);
+                break;
+            }
+        }
+        /* same fall normalised to the settled envelopes either side */
+        double e_loud = envtr[h0 - 1], e_quiet = envtr[nhop - 1];
+        double t63s = -1.0;
+        for (int i = h0 + 1; i < nhop; ++i) {
+            double f1 = (envtr[i - 1] - e_quiet) / (e_loud - e_quiet);
+            double f2 = (envtr[i] - e_quiet) / (e_loud - e_quiet);
+            if (f1 > exp(-1.0) && f2 <= exp(-1.0)) {
+                double f = (exp(-1.0) - f1) / (f2 - f1 + 1e-30);
+                t63s = (i - 1 - h0 + f) * (1000.0 * hop / FS);
+                break;
+            }
+        }
+        printf("     release 150 ms: envelope falls to 37%% of the step at "
+               "%.1f ms (%.1f ms settled-normalised; settled env %.3f -> %.3f) "
+               "(loud->quiet -6 -> -24 dBFS)\n", t63, t63s, e_loud, e_quiet);
+        printf("     release THD curve every 20 ms after the drop:");
+        for (int k = 0; k < 12; ++k) {
+            int s = loud + k * 960;
+            printf("\n       +%3d ms THD %6.2f", k * 20, window_thd(buf, s, 960, 0));
+        }
+        printf("\n       settled (+480 ms) THD %6.2f\n",
+               window_thd(buf, loud + 23040, 960, 0));
+        check(t63 > 100.0 && t63 < 210.0,
+              "release 150 ms: envelope 63%-fall time tracks ef_release_ms");
+        free(frac);
+        free(buf);
+    }
+
+    /* --- ef 0 identity: explicit 0 with odd times == defaults --- */
+    {
+        enum { N = 16384 };
+        static float a[2 * N], b[2 * N];
+        make_sine(a, N, 1000.0, -12.0);
+        memcpy(b, a, sizeof(a));
+        HsPreset p = ef_preset(0.0f, 12.0f, 77.0f, 999.0f);
+        HsState st;
+        setup(&st, &p);
+        hs_process(&st, a, N);
+        HsPreset q = ef_preset(0.0f, 12.0f, 10.0f, 150.0f);
+        setup(&st, &q);
+        hs_process(&st, b, N);
+        double d = max_diff(a, b, 2 * N);
+        printf("     ef explicit 0 (att 77/rel 999) vs defaults: max diff %.3g\n", d);
+        check(d == 0.0, "ef 0 with any attack/release is bit-identical to no EF");
+    }
+
+    /* --- LFO + EF sum and clamp --- */
+    {
+        HsPreset p = ef_preset(1.0f, 24.0f, 10.0f, 150.0f);
+        p.lfo_shape = HS_LFO_SINE;
+        p.lfo_rate = 2.0f;
+        p.band[0].lfo = 1.0f;
+        float *buf = (float *)calloc((size_t)FS * 2, sizeof(float));
+        if (!buf) { perror("calloc"); exit(2); }
+        make_sine(buf, FS, 1000.0, -6.0);
+        HsState st;
+        setup(&st, &p);
+        hs_process(&st, buf, FS);
+        int bad = 0;
+        double peak = 0.0;
+        for (int i = 0; i < 2 * FS; ++i) {
+            if (!isfinite(buf[i])) bad++;
+            if (fabs((double)buf[i]) > peak) peak = fabs((double)buf[i]);
+        }
+        printf("     LFO+EF drive24 lfo1 ef1 @-6 dBFS (eff clamped <=36): "
+               "peak %.2f, non-finite %d\n", peak, bad);
+        check(bad == 0 && peak > 0.0 && peak < 10.0,
+              "LFO+EF summed drive stays clamped and finite");
+        free(buf);
+    }
+
+    /* --- chunk-size invariance (EF + LFO combined path) --- */
+    {
+        enum { N = 48000 };
+        static float ref[2 * N], got[2 * N], input[2 * N];
+        HsPreset p = ef_preset(1.0f, 6.0f, 25.0f, 180.0f);
+        p.lfo_shape = HS_LFO_SINE;
+        p.lfo_rate = 2.0f;
+        p.band[0].lfo = 0.5f;
+        make_sine(input, N, 1000.0, -12.0);
+        HsState st;
+        memcpy(ref, input, sizeof(ref));
+        setup(&st, &p);
+        hs_process(&st, ref, N);
+        double d64, d37;
+        memcpy(got, input, sizeof(got));
+        setup(&st, &p);
+        for (int pos = 0; pos < N; pos += 64)
+            hs_process(&st, got + 2 * pos, 64);
+        d64 = max_diff(ref, got, 2 * N);
+        memcpy(got, input, sizeof(got));
+        setup(&st, &p);
+        for (int pos = 0; pos < N; ) {
+            int n = N - pos < 37 ? N - pos : 37;
+            hs_process(&st, got + 2 * pos, n);
+            pos += n;
+        }
+        d37 = max_diff(ref, got, 2 * N);
+        printf("     EF chunk invariance: 64-frame vs one call %.3g; "
+               "37-frame vs one call %.3g\n", d64, d37);
+        check(d64 == 0.0, "EF chunk invariance: 64-frame chunks == one call (exact)");
+        check(d37 == 0.0, "EF chunk invariance: 37-frame chunks == one call (exact)");
+    }
+
+    /* --- slopes x stereo x linear-phase with EF running --- */
+    {
+        static const int slopes[3] = { 12, 24, 48 };
+        int bad = 0;
+        double worst = 0.0;
+        for (int si = 0; si < 3; ++si)
+            for (int ms_mode = 0; ms_mode < 2; ++ms_mode)
+                for (int lin = 0; lin < 2; ++lin) {
+                    HsPreset p = ef_preset(0.9f, 12.0f, 15.0f, 200.0f);
+                    p.slope = slopes[si];
+                    p.stereo = ms_mode ? HS_STEREO_MS : HS_STEREO_LR;
+                    p.linear_phase = lin;
+                    p.bands = 4;
+                    p.cross_hz[0] = 200; p.cross_hz[1] = 1500; p.cross_hz[2] = 6000;
+                    for (int b = 0; b < 4; ++b) p.band[b] = p.band[0];
+                    HsState st;
+                    setup(&st, &p);
+                    float buf[2 * 8192];
+                    srand(777 + si * 13 + ms_mode * 3 + lin);
+                    for (int i = 0; i < 8192; ++i) {
+                        float v = ((float)rand() / RAND_MAX * 2.0f - 1.0f) * 0.5f;
+                        buf[2 * i] = v;
+                        buf[2 * i + 1] = 0.7f * v;
+                    }
+                    hs_process(&st, buf, 8192);
+                    for (int i = 0; i < 2 * 8192; ++i) {
+                        if (!isfinite(buf[i])) bad++;
+                        if (fabs((double)buf[i]) > worst) worst = fabs((double)buf[i]);
+                    }
+                }
+        printf("     EF on all slopes x lr/ms x lin/min (4-band): peak %.2f\n", worst);
+        check(bad == 0 && worst < 20.0,
+              "EF runs finite on every slope, in ms mode and linear-phase");
+    }
+
+    /* --- clamps --- */
+    {
+        HsPreset c;
+        hs_preset_default(&c);
+        c.ef_attack_ms = 999.0f; c.ef_release_ms = 99999.0f; c.band[0].ef = 5.0f;
+        hs_preset_clamp(&c);
+        check(c.ef_attack_ms == 100.0f && c.ef_release_ms == 2000.0f && c.band[0].ef == 1.0f,
+              "ef_attack/ef_release/ef clamp high (100 ms, 2000 ms, +1)");
+        c.ef_attack_ms = 0.0f; c.ef_release_ms = 0.0f; c.band[0].ef = -5.0f;
+        hs_preset_clamp(&c);
+        check(c.ef_attack_ms == 0.5f && c.ef_release_ms == 1.0f && c.band[0].ef == -1.0f,
+              "ef_attack/ef_release/ef clamp low (0.5 ms, 1 ms, -1)");
+        HsPreset d;
+        hs_preset_default(&d);
+        check(d.ef_attack_ms == 10.0f && d.ef_release_ms == 150.0f && d.band[0].ef == 0.0f,
+              "EF defaults are attack 10 ms, release 150 ms, amount 0");
+    }
+}
+
 static void test_preset_roundtrip(void)
 {
     HsPreset p;
@@ -1952,6 +2341,8 @@ static void test_preset_roundtrip(void)
     p.linear_phase = HS_LINEAR_PHASE_ON;
     p.lfo_rate = 2.5f;
     p.lfo_shape = HS_LFO_SAW;
+    p.ef_attack_ms = 25.0f;
+    p.ef_release_ms = 300.0f;
     p.cross_hz[0] = 600.0f;
     p.band[0].style = HS_TAPE_WARM;
     p.band[0].drive_db = 14.0f;
@@ -1964,6 +2355,8 @@ static void test_preset_roundtrip(void)
     p.band[0].dyn_release_ms = 90.0f;
     p.band[0].lfo = 0.75f;
     p.band[1].lfo = -0.5f;
+    p.band[0].ef = 0.8f;
+    p.band[1].ef = -0.4f;
     p.band[1].style = HS_CLEAN;
     p.band[1].mix = 0.5f;
     p.band[1].dyn = -0.35f;
@@ -1979,11 +2372,15 @@ static void test_preset_roundtrip(void)
               "print writes the lfo_rate header key");
         check(strstr(coll.buf, "lfo_shape = saw\n") != NULL,
               "print writes the lfo_shape header key");
+        check(strstr(coll.buf, "ef_attack_ms = 25.0\n") != NULL,
+              "print writes the ef_attack_ms header key");
+        check(strstr(coll.buf, "ef_release_ms = 300.0\n") != NULL,
+              "print writes the ef_release_ms header key");
         check(strstr(coll.buf, "linear_phase = on\n") != NULL,
               "print writes the linear_phase header key");
         char *band = strstr(coll.buf, "band = tape_warm");
-        check(band && strstr(band, "90.0 0.75\n") != NULL,
-              "printed band line ends dyn_rel then lfo");
+        check(band && strstr(band, "90.0 0.75 0.80\n") != NULL,
+              "printed band line ends dyn_rel then lfo then ef");
         int ntok = 0;
         if (band) {
             char *nl = strchr(band, '\n');
@@ -1993,8 +2390,8 @@ static void test_preset_roundtrip(void)
                  tok = strtok_r(NULL, " ", &save))
                 ntok++;
         }
-        printf("     printed band line tokens: %d (band, =, 15 fields)\n", ntok);
-        check(band && ntok == 17, "print writes 15 band fields (17 tokens with 'band =')");
+        printf("     printed band line tokens: %d (band, =, 16 fields)\n", ntok);
+        check(band && ntok == 18, "print writes 16 band fields (18 tokens with 'band =')");
     }
     HsPreset q;
     char err[128] = "";
@@ -2010,6 +2407,10 @@ static void test_preset_roundtrip(void)
           "lfo_rate/lfo_shape round-trip through preset save/parse");
     check(fabsf(q.band[0].lfo - 0.75f) < 0.01f && fabsf(q.band[1].lfo + 0.5f) < 0.01f,
           "per-band lfo round-trips (15th band field)");
+    check(fabsf(q.ef_attack_ms - 25.0f) < 0.01f && fabsf(q.ef_release_ms - 300.0f) < 0.01f,
+          "ef_attack_ms/ef_release_ms round-trip through preset save/parse");
+    check(fabsf(q.band[0].ef - 0.8f) < 0.01f && fabsf(q.band[1].ef + 0.4f) < 0.01f,
+          "per-band ef round-trips (16th band field)");
     check(q.band[0].style == HS_TAPE_WARM && fabsf(q.band[0].drive_db - 14.0f) < 0.1f &&
           fabsf(q.band[0].bass_db + 2.0f) < 0.1f, "existing band fields round-trip");
     check(fabsf(q.band[0].feedback - 0.6f) < 0.002f &&
@@ -2046,6 +2447,9 @@ static void test_preset_roundtrip(void)
     check(ok && old.lfo_rate == 1.0f && old.lfo_shape == HS_LFO_SINE &&
           old.band[0].lfo == 0.0f,
           "preset files without lfo keys parse as 1.0 Hz sine, lfo 0");
+    check(ok && old.ef_attack_ms == 10.0f && old.ef_release_ms == 150.0f &&
+          old.band[0].ef == 0.0f,
+          "preset files without ef keys parse as 10/150 ms, ef 0");
     /* a 14-field band line (fb/dyn tail, no lfo) parses with lfo off */
     f = fopen(path, "w");
     if (f) {
@@ -2059,12 +2463,27 @@ static void test_preset_roundtrip(void)
     check(ok && fabsf(old14.band[0].feedback - 0.1f) < 0.01f &&
           fabsf(old14.band[0].dyn - 0.2f) < 0.01f && old14.band[0].lfo == 0.0f,
           "old 14-field preset lines parse with lfo 0");
+    check(ok && old14.band[0].ef == 0.0f,
+          "old 14-field preset lines parse with ef 0");
+    /* a 15-field band line (lfo tail, no ef) parses with ef 0 */
+    f = fopen(path, "w");
+    if (f) {
+        fputs("band = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0 "
+              "0.100 900 0.20 -20.0 4.0 80.0 0.30\n", f);
+        fclose(f);
+    }
+    HsPreset old15;
+    ok = hs_preset_parse_file(path, &old15, err, sizeof(err)) == 0;
+    remove(path);
+    check(ok && fabsf(old15.band[0].lfo - 0.3f) < 0.01f && old15.band[0].ef == 0.0f,
+          "old 15-field preset lines parse with lfo kept, ef 0");
     /* explicit lfo keys parsing to the defaults == a file without them */
     f = fopen(path, "w");
     if (f) {
         fputs("lfo_rate = 1.0\nlfo_shape = sine\n"
+              "ef_attack_ms = 10.0\nef_release_ms = 150.0\n"
               "band = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0 "
-              "0.000 1200 0.00 -24.0 5.0 120.0 0.00\n", f);
+              "0.000 1200 0.00 -24.0 5.0 120.0 0.00 0.00\n", f);
         fclose(f);
     }
     HsPreset expl;
@@ -2073,6 +2492,9 @@ static void test_preset_roundtrip(void)
     check(ok && expl.lfo_rate == old.lfo_rate && expl.lfo_shape == old.lfo_shape &&
           expl.band[0].lfo == old.band[0].lfo && expl.band[0].drive_db == old.band[0].drive_db,
           "explicit lfo 0 preset == preset without the lfo keys");
+    check(ok && expl.ef_attack_ms == old.ef_attack_ms &&
+          expl.ef_release_ms == old.ef_release_ms && expl.band[0].ef == old.band[0].ef,
+          "explicit ef defaults == preset without the ef keys");
     HsPreset bad_slope = old;
     bad_slope.slope = 99;
     hs_preset_clamp(&bad_slope);
@@ -2148,6 +2570,7 @@ int main(void)
     printf("== feedback\n");    test_feedback();
     printf("== dynamics\n");    test_dynamics();
     printf("== lfo\n");         test_lfo();
+    printf("== envelope follower\n"); test_ef();
     printf("== presets\n");     test_preset_roundtrip();
     printf("== stability\n");   test_stability();
     printf(fails ? "\n%d FAILED\n" : "\nall checks passed\n", fails);

@@ -1,5 +1,6 @@
 #include "hurusat_dsp.h"
 
+#include <limits.h>
 #include <math.h>
 #include <string.h>
 
@@ -531,6 +532,26 @@ static void hs_update_dyn(HsState *s, const HsPreset *p)
     }
 }
 
+/* Envelope-follower one-pole coefficients from the header attack/release
+ * times: coef = exp(-1/(tau_seconds*fs)), tau clamped to >= 0.25 samples
+ * like the dynamics detector. The recursion itself (per band, per channel,
+ * on the pre-feedback band input) is
+ *   a = |x|; env = a + coef*(env - a),  coef = att if a > env else rel
+ * so env reaches ~63% of a step in attack_ms and falls the same fraction
+ * of the way to a new level in release_ms. */
+static void hs_update_ef(HsState *s, const HsPreset *p)
+{
+    double fsd = (double)s->fs;
+    double ta = (double)p->ef_attack_ms * 0.001 * fsd;
+    double tr = (double)p->ef_release_ms * 0.001 * fsd;
+    float att = (float)exp(-1.0 / (ta > 0.25 ? ta : 0.25));
+    float rel = (float)exp(-1.0 / (tr > 0.25 ? tr : 0.25));
+    for (int b = 0; b < HS_MAX_BANDS; ++b) {
+        s->ef_att[b] = att;
+        s->ef_rel[b] = rel;
+    }
+}
+
 static void hs_blend_preset(HsPreset *d, const HsPreset *t, float a)
 {
     if (a <= 0.0f) return;
@@ -538,6 +559,8 @@ static void hs_blend_preset(HsPreset *d, const HsPreset *t, float a)
 #define BL(f) d->f = d->f + (t->f - d->f) * a
     BL(output_db);
     BL(lfo_rate); /* blends like drive; the phase re-anchors, never jumps */
+    BL(ef_attack_ms); /* blends like the dynamics times */
+    BL(ef_release_ms);
     for (int sp = 0; sp < HS_MAX_SPLITS; ++sp) BL(cross_hz[sp]);
     for (int b = 0; b < HS_MAX_BANDS; ++b) {
         BL(band[b].drive_db); BL(band[b].mix); BL(band[b].bass_db);
@@ -546,6 +569,7 @@ static void hs_blend_preset(HsPreset *d, const HsPreset *t, float a)
         BL(band[b].dyn); BL(band[b].dyn_thresh_db);
         BL(band[b].dyn_attack_ms); BL(band[b].dyn_release_ms);
         BL(band[b].lfo); /* blends like drive */
+        BL(band[b].ef); /* blends like drive */
         d->band[b].style = t->band[b].style;
     }
     d->bands = t->bands;
@@ -566,7 +590,9 @@ static int hs_preset_converged(const HsPreset *d, const HsPreset *t)
         d->oversample != t->oversample || d->solo != t->solo)
         return 0;
     if (fabsf(d->output_db - t->output_db) > 1e-4f ||
-        fabsf(d->lfo_rate - t->lfo_rate) > 1e-4f)
+        fabsf(d->lfo_rate - t->lfo_rate) > 1e-4f ||
+        fabsf(d->ef_attack_ms - t->ef_attack_ms) > 1e-2f ||
+        fabsf(d->ef_release_ms - t->ef_release_ms) > 1e-2f)
         return 0;
     for (int sp = 0; sp < HS_MAX_SPLITS; ++sp)
         if (fabsf(d->cross_hz[sp] - t->cross_hz[sp]) > 1e-3f) return 0;
@@ -585,7 +611,8 @@ static int hs_preset_converged(const HsPreset *d, const HsPreset *t)
             fabsf(d->band[b].dyn_thresh_db - t->band[b].dyn_thresh_db) > 1e-3f ||
             fabsf(d->band[b].dyn_attack_ms - t->band[b].dyn_attack_ms) > 1e-2f ||
             fabsf(d->band[b].dyn_release_ms - t->band[b].dyn_release_ms) > 1e-2f ||
-            fabsf(d->band[b].lfo - t->band[b].lfo) > 1e-4f)
+            fabsf(d->band[b].lfo - t->band[b].lfo) > 1e-4f ||
+            fabsf(d->band[b].ef - t->band[b].ef) > 1e-4f)
             return 0;
     }
     return 1;
@@ -647,6 +674,7 @@ static void hs_control_update(HsState *s)
     float a = (float)(1.0 - exp(-HS_CTRL / (0.010 * (double)s->fs)));
     hs_blend_preset(&s->cur, &s->tgt, a);
     hs_update_dyn(s, &s->cur);
+    hs_update_ef(s, &s->cur);
     hs_design_filters(s, &s->cur, s->tone_tgt, s->xlp_tgt, s->xhp_tgt,
                      s->ap_tgt, s->fb_tgt);
 
@@ -737,6 +765,12 @@ void hs_apply(HsState *s, const HsPreset *in)
         s->lin_ready = 0;
     }
     hs_update_dyn(s, &p);
+    hs_update_ef(s, &p);
+    /* The EF boundary values describe the old preset's grid block; force a
+     * recompute at the next block (the envelopes in bch keep running, and
+     * are reset only where the other band states are: a stereo switch). */
+    s->ef_mod_block = ULLONG_MAX;
+    memset(s->ef_prev_valid, 0, sizeof(s->ef_prev_valid));
     s->tgt = p;
     s->rt_ready = 1;
     s->rt_active = 0;
@@ -868,6 +902,18 @@ static inline float dyn_gain(HsState *s, int b, float env)
     return powf(10.0f, gdb / 20.0f);
 }
 
+/* Map a linear peak envelope to the EF modulation value over a fixed
+ * -60..0 dBFS window: ef_db = 20*log10(max(env, 1e-9)),
+ * ef_value = clamp((ef_db + 60)/60, 0, 1) (-60 dBFS -> 0, -12 -> 0.8,
+ * 0 dBFS -> 1). Evaluated only at 64-sample grid boundaries, never per
+ * sample. */
+static float hs_ef_value(float env)
+{
+    float e = env > 1e-9f ? env : 1e-9f;
+    float v = (20.0f * log10f(e) + 60.0f) / 60.0f;
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
 static void hs_process_chunk(HsState *s, float *buf, int frames);
 
 void hs_process(HsState *s, float *buf, int frames)
@@ -924,9 +970,15 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
      * the host chunked its calls. With every band's lfo at 0 this whole
      * path is skipped and the gains above are used unchanged. */
     int mod_active = 0;
-    for (int b = 0; b < nb; ++b)
+    int ef_active = 0;
+    for (int b = 0; b < nb; ++b) {
         if (p->band[b].lfo != 0.0f) mod_active = 1;
+        if (p->band[b].ef != 0.0f) ef_active = 1;
+    }
     float drv_s[HS_CTRL][HS_MAX_BANDS], eff_s[HS_CTRL][HS_MAX_BANDS];
+    /* Per-channel EF+LFO drive values (only filled when ef_active). */
+    float drv_es[HS_CTRL][HS_MAX_BANDS][HS_MAX_CH];
+    float eff_es[HS_CTRL][HS_MAX_BANDS][HS_MAX_CH];
     const double lfo_inc = (double)p->lfo_rate / (double)s->fs;
     /* A rate change re-anchors the closed-form phase at the current
      * sample (phase itself is continuous), so a blended rate slews the
@@ -936,7 +988,7 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
         s->lfo_anchor_phase = s->lfo_phase;
         s->lfo_anchor_rate = p->lfo_rate;
     }
-    if (mod_active) {
+    if (mod_active && !ef_active) {
         int i = 0;
         while (i < frames) {
             unsigned long long gpos = s->lfo_pos + (unsigned long long)i;
@@ -968,6 +1020,77 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
                     drv_s[i + k][b] = drv0[b] + (drv1[b] - drv0[b]) * t;
                     eff_s[i + k][b] = eff0[b] + (eff1[b] - eff0[b]) * t;
                 }
+            }
+            i += seg;
+        }
+    }
+
+    /* Envelope follower -> per-band drive, summed with the LFO term:
+     *   clamp(band.drive_db + (band.lfo * lfo_value
+     *                          + band.ef * ef_value_b,c) * 12, 0, 36) dB
+     * per band b and channel c, the shaper's normalisation/makeup following
+     * the effective drive exactly as for the LFO. The envelope itself runs
+     * per sample in the loop below (on the un-driven, pre-feedback band
+     * input), but the mapping to a drive value rides the same 64-sample
+     * grid as the LFO: at a grid boundary the envelope accumulated up to
+     * that boundary is mapped once (one log10f + powf per band per channel
+     * per boundary, none per sample), and the block that follows
+     * interpolates the EF term from the previous boundary's value to this
+     * one while the (closed-form, known ahead) LFO term interpolates to
+     * the next boundary -- so the EF term lags its ideal by at most one
+     * block (~1.3 ms at 48 kHz), negligible next to the >= 0.5 ms attack.
+     * The boundary values are kept in the state (ef_drv0/1, ef_eff0/1,
+     * keyed by ef_mod_block) so a host chunk that starts mid-block reuses
+     * the values computed at that block's start: chunk-size invariance.
+     * With every band's ef at 0 this path is skipped entirely and the
+     * LFO/static gains above are used unchanged (bit-identical). */
+    if (ef_active) {
+        int i = 0;
+        while (i < frames) {
+            unsigned long long gpos = s->lfo_pos + (unsigned long long)i;
+            int off = (int)(gpos % HS_CTRL);
+            int seg = HS_CTRL - off;
+            if (seg > frames - i) seg = frames - i;
+            unsigned long long grid0 = gpos - (unsigned long long)off;
+            unsigned long long block = grid0 / HS_CTRL;
+            if (s->ef_mod_block != block) {
+                double v0 = hs_lfo_value(p->lfo_shape,
+                                         hs_lfo_phase_at(s, grid0, lfo_inc));
+                double v1 = hs_lfo_value(p->lfo_shape,
+                                         hs_lfo_phase_at(s, grid0 + HS_CTRL,
+                                                         lfo_inc));
+                for (int b = 0; b < nb; ++b) {
+                    for (int c = 0; c < ch; ++c) {
+                        float ef_cur = hs_ef_value(s->bch[b][c].ef_env);
+                        float ef_prev = s->ef_prev_valid[b][c]
+                                        ? s->ef_prev_value[b][c] : ef_cur;
+                        double e0 = clampd((double)p->band[b].drive_db
+                                           + ((double)p->band[b].lfo * v0
+                                              + (double)p->band[b].ef * ef_prev) * 12.0,
+                                           0.0, 36.0);
+                        double e1 = clampd((double)p->band[b].drive_db
+                                           + ((double)p->band[b].lfo * v1
+                                              + (double)p->band[b].ef * ef_cur) * 12.0,
+                                           0.0, 36.0);
+                        s->ef_eff0[b][c] = (float)e0;
+                        s->ef_eff1[b][c] = (float)e1;
+                        s->ef_drv0[b][c] = powf(10.0f, s->ef_eff0[b][c] / 20.0f);
+                        s->ef_drv1[b][c] = powf(10.0f, s->ef_eff1[b][c] / 20.0f);
+                        s->ef_prev_value[b][c] = ef_cur;
+                        s->ef_prev_valid[b][c] = 1;
+                    }
+                }
+                s->ef_mod_block = block;
+            }
+            for (int k = 0; k < seg; ++k) {
+                float t = (float)(off + k) / (float)HS_CTRL;
+                for (int b = 0; b < nb; ++b)
+                    for (int c = 0; c < ch; ++c) {
+                        drv_es[i + k][b][c] = s->ef_drv0[b][c]
+                            + (s->ef_drv1[b][c] - s->ef_drv0[b][c]) * t;
+                        eff_es[i + k][b][c] = s->ef_eff0[b][c]
+                            + (s->ef_eff1[b][c] - s->ef_eff0[b][c]) * t;
+                    }
             }
             i += seg;
         }
@@ -1067,8 +1190,21 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
                 HsBandCh *bc = &s->bch[b][c];
                 const HsBandParam *bp = &p->band[b];
                 const float band_in = bs[b];
-                const float drv_b = mod_active ? drv_s[n][b] : drv[b];
-                const float eff_b = mod_active ? eff_s[n][b] : bp->drive_db;
+                /* EF peak follower on the un-driven band input (the signal
+                 * the dynamics detector sees; the drive gain ahead of the
+                 * shaper does not feed it). Runs every sample for every
+                 * active band -- solo-muted and clean included -- so the
+                 * envelope is continuous through control changes and is
+                 * already warm if ef is raised later. */
+                {
+                    const float a = fabsf(band_in);
+                    const float coef = a > bc->ef_env ? s->ef_att[b] : s->ef_rel[b];
+                    bc->ef_env = a + coef * (bc->ef_env - a);
+                }
+                const float drv_b = ef_active ? drv_es[n][b][c]
+                                  : (mod_active ? drv_s[n][b] : drv[b]);
+                const float eff_b = ef_active ? eff_es[n][b][c]
+                                  : (mod_active ? eff_s[n][b] : bp->drive_db);
                 if (p->solo >= 0 && p->solo != b) {
                     /* keep filter/shaper states moving for a click-free solo,
                      * but do not contribute to the output */

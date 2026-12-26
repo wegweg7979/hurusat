@@ -10,9 +10,9 @@
 #include <string.h>
 #include <unistd.h>
 
-#define HS_SHARED_MAGIC_LEGACY 0x48535536u /* "HSU6" */
+#define HS_SHARED_MAGIC_LEGACY 0x48535537u /* "HSU7" */
 
-/* HsBandParam / HsPreset as of HSU6 (schema 5, before linear_phase). */
+/* HsBandParam / HsPreset as of HSU7 (schema 6, before the ef fields). */
 typedef struct {
     int style;
     float drive_db;
@@ -37,6 +37,7 @@ typedef struct {
     int oversample;
     int slope;
     int stereo;
+    int linear_phase;
     float lfo_rate;
     int lfo_shape;
     float output_db;
@@ -80,13 +81,15 @@ static void hs_migrate_legacy(HsShared *sh, const LegacyHsShared *old)
     sh->schema = HS_SCHEMA;
     sh->fs = src.fs;
     sh->seq = src.seq;
-    /* defaults supply linear_phase (off); the LFO fields migrate as-is */
+    /* defaults supply the ef fields (amounts 0, attack 10 ms, release
+     * 150 ms); linear_phase and the LFO fields migrate as-is */
     hs_preset_default(&sh->preset);
     sh->preset.bands = src.preset.bands;
     memcpy(sh->preset.cross_hz, src.preset.cross_hz, sizeof(sh->preset.cross_hz));
     sh->preset.oversample = src.preset.oversample;
     sh->preset.slope = src.preset.slope;
     sh->preset.stereo = src.preset.stereo;
+    sh->preset.linear_phase = src.preset.linear_phase;
     sh->preset.lfo_rate = src.preset.lfo_rate;
     sh->preset.lfo_shape = src.preset.lfo_shape;
     sh->preset.output_db = src.preset.output_db;

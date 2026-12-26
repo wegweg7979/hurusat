@@ -27,8 +27,9 @@ pair is M/S instead of L/R, see **Stereo mode** below):
 ```
 split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses;
       or the zero-phase FIR tree when linear_phase = on, see Crossover)
-  -> per band: (+ feedback) -> drive gain (global LFO-modulated, see
-     Modulation) -> oversampled waveshaper (halfband 95/31-tap)
+  -> per band: (+ feedback) -> drive gain (global LFO- and
+     envelope-follower-modulated, see Modulation) -> oversampled waveshaper
+     (halfband 95/31-tap)
      -> DC blocker (20 Hz) -> tone stack (bass/mid/treble/presence biquads)
      -> level -> dry/wet mix -> dynamics gain (detector on the band input)
   -> sum -> output gain
@@ -136,7 +137,9 @@ split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses;
   (`sine|tri|saw|square`, default `sine`); each band carries an `lfo`
   amount (−1..+1, default 0 = off). The effective drive of band *b* at any
   moment is
-  `clamp(band.drive_db + band.lfo * 12.0 * lfo_value, 0, 36)` dB, and only
+  `clamp(band.drive_db + (band.lfo * lfo_value + band.ef * ef_value) * 12.0, 0, 36)`
+  dB (the `ef` term is the envelope follower's, see the next bullet; with
+  every `ef` at 0 this reduces to the LFO-only formula), and only
   the drive is modulated: the shaper receives that effective drive as its
   `drive_db`, so its normalisation/makeup follows exactly as after a static
   drive change and levels stay roughly constant as the drive moves. With
@@ -177,6 +180,67 @@ split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses;
   phase ½ (20.99 % vs 21.06 %). With every amount at 0 (or an old preset
   without the keys) the path is bit-identical to the build before this
   feature existed.
+- **Envelope follower** (per-band → drive, summed with the LFO): the preset
+  header carries `ef_attack_ms` (0.5–100 ms, default 10) and
+  `ef_release_ms` (1–2000 ms, default 150); each band carries an `ef`
+  amount (−1..+1, default 0 = off; the 16th band field). Per band and
+  channel a peak envelope follows that band's own input signal — the
+  sample after the crossover (the same pre-feedback band input the
+  dynamics detector sees), *before* the drive gain, so the follower reads
+  signal level, not driven level:
+  `a = |x|; env = a + coef·(env − a)` per sample, with
+  `coef = exp(−1/(attack_ms·fs/1000))` when `a > env` and
+  `exp(−1/(release_ms·fs/1000))` otherwise (the same one-pole shape as the
+  dynamics detector). The linear envelope is mapped over a fixed
+  −60..0 dBFS window: `ef_db = 20·log10(max(env, 1e-9))`,
+  `ef_value = clamp((ef_db + 60)/60, 0, 1)` (−60 dBFS → 0, −12 dBFS → 0.8,
+  0 dBFS → 1). The effective drive is the combined formula in the LFO
+  bullet — both sources summed before the clamp — and only the drive is
+  modulated (the shaper's normalisation/makeup follows the effective
+  drive, as a static change would). The envelope runs per sample, but
+  the mapping to a drive value rides the LFO's 64-sample control grid:
+  at a grid boundary the envelope accumulated up to that boundary is
+  mapped once (one `log10f` + `powf` per band per channel per boundary,
+  none per sample), and the following block linearly interpolates the EF
+  term from the previous boundary's value to this one while the LFO term
+  interpolates ahead to the next boundary, so the EF term lags its ideal
+  by at most one block (~1.3 ms at 48 kHz). Boundary values are kept in
+  the state, so arbitrary host chunk sizes render identically (measured:
+  64-frame and 37-frame chunks vs one call, max diff exactly 0). The
+  envelope state tracks continuously — it runs even while `ef` is 0, so
+  raising the amount later starts from a warm envelope — through
+  `hs_apply_rt` control changes (where `ef` blends like `lfo`/drive and
+  `ef_attack_ms`/`ef_release_ms` blend like the dynamics times, with the
+  coefficients re-derived per control update), and it resets exactly
+  where the other per-band states reset (a stereo-mode `hs_apply`).
+  In `stereo = ms` the two channels are M and S, so centre and side get
+  their own followers. Measured (band 0 `tube_juicy`, drive 6 dB, `ef` +1,
+  1 kHz, THD in the last 25 ms of 1 s): at −12 dBFS the settled envelope
+  maps to `ef_value` 0.785 (theory 0.8; the end-of-render sample sits
+  below the sine peak) and the THD is 25.40 % vs 25.65 % for a static
+  preset at drive 15.6 dB (= 6 + 0.8·12); at −6 dBFS `ef_value` 0.885
+  (theory 0.9), THD 34.49 % vs static 16.8 dB 34.65 %; at −24 dBFS
+  `ef_value` 0.585 (theory 0.6), THD 9.84 % vs static 13.2 dB 10.01 % —
+  louder is driven harder. With `ef` −1 at base drive 18 dB the sense
+  inverts: −24 dBFS settles at effective 11.0 dB (THD 8.03 % vs static
+  10.8 dB 7.88 %) and −6 dBFS at 7.4 dB (22.67 % vs static 7.2 dB
+  22.45 %), so the quiet tone keeps more drive. Step response (silence →
+  −6 dBFS burst, attack 40 ms): the envelope reaches 63 % of its settled
+  value at 54.1 ms (63 % of the sine peak itself at 91.0 ms, because a
+  peak follower attacks only near the sine peaks and settles below the
+  peak; the log-mapped `ef_value` reaches 63 % of its settled 0.9 at
+  5.9 ms), and the 20 ms window THD climbs 28.38 % (+0 ms) → 32.72
+  (+20) → 33.39 (+40) → 33.72 (+60) → 34.02 (+100) → 34.29 % (+380,
+  settled); at attack 10 ms the settled-normalised 63 % time is 16.1 ms
+  (×3.37 scaling for ×4 attack). Release (loud −6 dBFS → quiet −24 dBFS
+  probe, release 150 ms): the envelope falls to 37 % of the step at
+  115.6 ms (134.9 ms normalised to the settled envelopes 0.452 → 0.057),
+  and the window THD decays 13.82 % (+0 ms) → 13.23 (+20) → 12.77 (+60)
+  → 12.16 (+120) → 11.25 (+200) → 9.87 % (+480, settled). LFO + EF
+  together (drive 24, `lfo` 1 sine 2 Hz, `ef` 1, −6 dBFS) stay clamped
+  at ≤36 dB and finite (peak 0.44). With every amount at 0 (or an old
+  preset without the keys) the path is bit-identical to the build before
+  this feature existed.
 - **Mix** uses a fractional delay on the dry band matched to the oversampler's
   exact latency (47 / 54.5 / 58.25 samples at 2× / 4× / 8×), so dry+wet does
   not comb and the level is identical across oversampling factors.
@@ -198,8 +262,8 @@ split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses;
   crossover and per-band states are dropped so no stale L/R history
   rings into the M/S tree) and settles onto the new mode's render.
 
-Not yet (next stages): modulation beyond the LFO
-(envelopes/expression follower/matrix). Status: ~21 % of one core for 6 bands at 8× realtime on
+Not yet (next stages): modulation beyond the LFO + envelope follower
+(envelope generators/matrix). Status: ~21 % of one core for 6 bands at 8× realtime on
 this machine (halfband filtering dominates); dynamics on all 6 bands at 8×
 measured 20.8 → 21.8 % — the `log10f`/`powf` in the detector is small next to
 the halfband work.
@@ -324,21 +388,28 @@ stereo = lr
 linear_phase = off
 lfo_rate = 1.0
 lfo_shape = sine
+ef_attack_ms = 10.0
+ef_release_ms = 150.0
 output = 0.0
 cross = 150 600 2500
 band = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0
        style      drive mix bass mid treble pres level
-       [feedback fb_freq dyn dyn_thresh dyn_att dyn_rel lfo]   # optional tail
+       [feedback fb_freq dyn dyn_thresh dyn_att dyn_rel lfo ef]  # optional tail
 ```
 
-The seven optional tail fields default to `0 1200 0 -24 5 120 0` when omitted, so
-older 8-field and 14-field lines keep loading with feedback, dynamics and
-the LFO amount off. `hs_preset_print` always writes all 15 fields. The
+The eight optional tail fields default to `0 1200 0 -24 5 120 0 0` when omitted, so
+older 8-field, 14-field and 15-field lines keep loading with feedback, dynamics,
+the LFO amount and the envelope follower off. `hs_preset_print` always writes
+all 16 fields. The
 `lfo_rate`/`lfo_shape` lines are optional too: files without them (or with
 an unknown shape) load as 1.0 Hz sine, out-of-range rates clamp to
 0.05–20 Hz, `hs_preset_print` always writes both lines, and the shared-file
-schema is HSU7 (schema 6; HSU6 files migrate with `linear_phase` off, their
-LFO fields preserved). The `slope` line is optional
+schema is HSU8 (schema 7; HSU7 files migrate with the ef fields at their
+defaults — amounts 0, attack 10 ms, release 150 ms — their `linear_phase`
+and LFO fields preserved). The `ef_attack_ms`/`ef_release_ms` lines are
+optional likewise: files without them load as 10/150 ms, out-of-range times
+clamp to 0.5–100 ms / 1–2000 ms, and `hs_preset_print` always writes both
+lines. The `slope` line is optional
 too: preset files without it load as 24 dB/oct, and invalid slopes clamp to 24.
 The `stereo` line is optional likewise: files without it (or with an unknown
 value) load as `lr`, and `hs_preset_print` always writes it. The
@@ -346,10 +417,10 @@ value) load as `lr`, and `hs_preset_print` always writes it. The
 other than `on`) load as `off`, and `hs_preset_print` always writes it.
 
 CLI overrides apply to band 0: `--style --drive --mix --tone b,m,t,p --level
---feedback --fb-freq --dynamics --dyn-thresh --dyn-att --dyn-rel --lfo`,
+--feedback --fb-freq --dynamics --dyn-thresh --dyn-att --dyn-rel --lfo --ef`,
 plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48
 --stereo lr|ms --linear-phase on|off --lfo-rate HZ --lfo-shape sine|tri|saw|square
---solo N --output dB`.
+--ef-attack MS --ef-release MS --solo N --output dB`.
 
 ## Verification (`bin/sat-check`)
 
@@ -454,14 +525,42 @@ plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48
   (all amounts 0 / old presets) path is bit-identical to the pre-LFO build
   (all harness numbers above unchanged, warm/full raw renders keep their
   sha256)
+- envelope follower → drive (band 0 `tube_juicy`, drive 6 dB, `ef` +1, see
+  **Envelope follower**): steady state at −12 dBFS measured THD 25.40 % vs
+  static 15.6 dB (= base + 0.8·12) 25.65 % (ratio 0.99; settled `ef_value`
+  0.785 vs theory 0.800); level dependence −6 dBFS THD 34.49 % vs static
+  16.8 dB 34.65 % (×1.00, `ef_value` 0.885 vs 0.900) and −24 dBFS 9.84 % vs
+  static 13.2 dB 10.01 % (×0.98, 0.585 vs 0.600) — louder drives harder;
+  negative `ef` −1 at base 18 dB inverts (quiet −24 dBFS eff. 11.0 dB THD
+  8.03 % vs static 10.8 dB 7.88 %; loud −6 dBFS eff. 7.4 dB 22.67 % vs
+  static 7.2 dB 22.45 %). Step response (silence → −6 dBFS burst): attack
+  40 ms envelope 63 % of settled at 54.1 ms (63 % of peak 91.0 ms;
+  `ef_value` 63 % at 5.9 ms) with 20 ms THD windows 28.38 → 32.72 → 33.39
+  → 33.72 → 34.02 → … → 34.29 % settled; attack 10 ms gives 16.1 ms
+  (×3.37 for ×4 attack); release 150 ms (loud → −24 dBFS probe) falls to
+  37 % at 115.6 ms (134.9 ms settled-normalised), THD 13.82 % → 9.87 %
+  settled. LFO + EF at drive 24 (`lfo` 1 sine, `ef` 1, −6 dBFS) stays
+  finite and clamped (peak 0.44). Chunk invariance with EF + LFO: 64-frame
+  and 37-frame chunks vs one call both max diff exactly 0. EF runs finite
+  (peak 2.05) on every slope × lr/ms × linear-phase/min-phase (4-band).
+  Explicit `ef` 0 with any attack/release is bit-identical to the defaults.
+  The smoothing check's live `ef` 0 → 1 case steps 0.0461 instantly vs
+  0.0154 smoothed (ratio 0.33) and settles to the same level. The default
+  (all amounts 0 / old presets) path is bit-identical to the pre-EF build
+  (all harness numbers above unchanged, warm/full raw renders keep their
+  sha256, and an LFO-only render against the previous build matches
+  byte-for-byte)
 - preset round-trip incl. all 6 feedback/dynamics fields, the per-band
-  `lfo` 15th field, `lfo_rate`/`lfo_shape` header keys (2.5 Hz saw), `slope`
+  `lfo` 15th field, the per-band `ef` 16th field, `lfo_rate`/`lfo_shape`
+  header keys (2.5 Hz saw), `ef_attack_ms`/`ef_release_ms` header keys
+  (25/300 ms), `slope`
   (48 dB/oct), `stereo` (ms) and `linear_phase` (on; explicit off and
   unknown values parse as off, invalid values clamp to off), print writing
-  15 band fields, and old 8-field / 14-field band lines / slope-less /
-  stereo-less / linear_phase-less / lfo-less files parse with feedback,
-  dynamics and lfo off, slope 24, stereo lr, linear_phase off and 1.0 Hz
-  sine (invalid slope/stereo/lfo values clamp likewise)
+  16 band fields, and old 8-field / 14-field / 15-field band lines /
+  slope-less / stereo-less / linear_phase-less / lfo-less / ef-less files
+  parse with feedback,
+  dynamics, lfo and ef off, slope 24, stereo lr, linear_phase off, 1.0 Hz
+  sine and 10/150 ms ef times (invalid slope/stereo/lfo/ef values clamp likewise)
 
 CLI checks cover preset parsing, `--raw`, and an ffmpeg wav→wav round-trip.
 
