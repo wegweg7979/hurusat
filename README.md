@@ -1,5 +1,7 @@
 # hurusat — multiband saturation, first cut
 
+![hurusat window](docs/screenshot.png)
+
 A standalone multiband saturator in the spirit of FabFilter Saturn 2's core
 engine: up to 6 bands split with Linkwitz-Riley crossovers, per-band distortion
 style, drive, mix, tone and level, with selectable oversampling (1–8×).
