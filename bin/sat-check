@@ -36,10 +36,10 @@ grep -q '^slope = 48$' "$tmp/slope48.txt" \
 ./hurusat --print-config --preset warm > "$tmp/slope_default.txt"
 grep -q '^slope = 24$' "$tmp/slope_default.txt" \
     || { echo "FAIL: preset without slope did not default to 24:"; cat "$tmp/slope_default.txt"; exit 1; }
-./hurusat --print-config --slope 99 > "$tmp/slope_bad.txt"
-grep -q '^slope = 24$' "$tmp/slope_bad.txt" \
-    || { echo "FAIL: invalid --slope 99 did not clamp to 24:"; cat "$tmp/slope_bad.txt"; exit 1; }
-echo "ok  --slope 12/48 appear in print-config; old files and invalid values give 24"
+if ./hurusat --print-config --slope 99 >/dev/null 2>&1; then
+    echo "FAIL: --slope 99 was accepted"; exit 1
+fi
+echo "ok  --slope 12/48 appear in print-config; invalid CLI slope is rejected (exit 2), old preset files give 24"
 
 echo "== mid/side stereo CLI override + default from old preset files"
 ./hurusat --print-config --preset warm --stereo ms > "$tmp/stereo_ms.txt"
@@ -130,6 +130,16 @@ grep -q 'band = .* 0\.00 0\.00 0\.00 0\.00$' "$tmp/mixmod_default.txt" \
 grep -q 'band = .* 0\.00 0\.00 1\.00 -1\.00$' "$tmp/mixmod_bad.txt" \
     || { echo "FAIL: invalid --lfo-mix 5/--ef-mix -5 did not clamp to 1.00/-1.00:"; cat "$tmp/mixmod_bad.txt"; exit 1; }
 echo "ok  --lfo-mix/--ef-mix appear in print-config (negative ok); defaults 0, invalid values clamp"
+
+# an out-of-range discrete --bands/--oversample/--slope/--solo/--rate is an
+# error, not a silent clamp to a different topology (cf. exciter --bands)
+for opt_bad in "--bands 7" "--bands x" "--bands 0" "--oversample 3" \
+               "--oversample x" "--slope 99" "--slope x" "--solo 9" "--solo x" "--rate 100"; do
+    if ./hurusat --print-config $opt_bad >/dev/null 2>&1; then
+        echo "FAIL: $opt_bad was accepted"; exit 1
+    fi
+done
+echo "ok  invalid discrete --bands/--oversample/--slope/--solo/--rate are rejected (exit 2)"
 
 echo "== CLI raw: preset 'full' adds distortion to a 1 kHz tone"
 python3 - "$tmp" <<'PY'

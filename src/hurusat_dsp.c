@@ -764,12 +764,15 @@ void hs_apply(HsState *s, const HsPreset *in)
         for (int b = first; b < last && b < HS_MAX_BANDS; ++b)
             memset(&s->bch[b], 0, sizeof(s->bch[b]));
         /* splits k >= nb-1 are inactive too: their crossover sections and
-         * alignment allpasses are frozen on a bands change */
+         * alignment allpasses are frozen on a bands change. The allpass
+         * state is s->ap[band][split] (band k passes through every deeper
+         * split j > k): clear every band slot of a deactivated split. */
         for (int sp = first - 1; sp < last - 1 && sp < HS_MAX_SPLITS; ++sp) {
             if (sp < 0) continue;
             memset(s->xlp[sp], 0, sizeof(s->xlp[sp]));
             memset(s->xhp[sp], 0, sizeof(s->xhp[sp]));
-            memset(s->ap[sp], 0, sizeof(s->ap[sp]));
+            for (int b = 0; b < HS_MAX_BANDS; ++b)
+                memset(s->ap[b][sp], 0, sizeof(s->ap[b][sp]));
         }
     }
     s->cur = p;

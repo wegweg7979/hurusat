@@ -324,11 +324,23 @@ int main(int argc, char *argv[])
         } else if (!strcmp(argv[i], "--output") && i + 1 < argc) {
             p.output_db = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--solo") && i + 1 < argc) {
-            p.solo = atoi(argv[++i]);
+            const char *sv = argv[++i];
+            char *send = NULL;
+            long sv_n = strtol(sv, &send, 10);
+            if (!send || *send != '\0' || sv_n < -1 || sv_n >= HS_MAX_BANDS) {
+                fprintf(stderr, "hurusat: invalid --solo '%s' (-1..%d)\n", sv, HS_MAX_BANDS - 1);
+                return 2;
+            }
+            p.solo = (int)sv_n;
         } else if (!strcmp(argv[i], "--bands") && i + 1 < argc) {
-            int nb = atoi(argv[++i]);
-            if (nb < 1) nb = 1;
-            if (nb > HS_MAX_BANDS) nb = HS_MAX_BANDS;
+            const char *bv = argv[++i];
+            char *bend = NULL;
+            long bv_n = strtol(bv, &bend, 10);
+            if (!bend || *bend != '\0' || bv_n < 1 || bv_n > HS_MAX_BANDS) {
+                fprintf(stderr, "hurusat: invalid --bands '%s' (1..%d)\n", bv, HS_MAX_BANDS);
+                return 2;
+            }
+            int nb = (int)bv_n;
             int old = p.bands;
             for (int b = old; b < nb; ++b) p.band[b] = p.band[old - 1];
             p.bands = nb;
@@ -344,16 +356,37 @@ int main(int argc, char *argv[])
             int n = parse_floats(argv[++i], c, HS_MAX_SPLITS);
             for (int k = 0; k < n; ++k) p.cross_hz[k] = c[k];
         } else if (!strcmp(argv[i], "--oversample") && i + 1 < argc) {
-            p.oversample = atoi(argv[++i]);
+            const char *ov = argv[++i];
+            char *oend = NULL;
+            long ov_n = strtol(ov, &oend, 10);
+            if (!oend || *oend != '\0' || (ov_n != 1 && ov_n != 2 && ov_n != 4 && ov_n != 8)) {
+                fprintf(stderr, "hurusat: invalid --oversample '%s' (1, 2, 4 or 8)\n", ov);
+                return 2;
+            }
+            p.oversample = (int)ov_n;
         } else if (!strcmp(argv[i], "--slope") && i + 1 < argc) {
-            p.slope = atoi(argv[++i]);
+            const char *sv2 = argv[++i];
+            char *send2 = NULL;
+            long sn = strtol(sv2, &send2, 10);
+            if (!send2 || *send2 != '\0' || (sn != 12 && sn != 24 && sn != 48)) {
+                fprintf(stderr, "hurusat: invalid --slope '%s' (12, 24 or 48)\n", sv2);
+                return 2;
+            }
+            p.slope = (int)sn;
         } else if (!strcmp(argv[i], "--stereo") && i + 1 < argc) {
             p.stereo = !strcmp(argv[++i], "ms") ? HS_STEREO_MS : HS_STEREO_LR;
         } else if (!strcmp(argv[i], "--linear-phase") && i + 1 < argc) {
             p.linear_phase = !strcmp(argv[++i], "on") ? HS_LINEAR_PHASE_ON
                                                       : HS_LINEAR_PHASE_OFF;
         } else if (!strcmp(argv[i], "--rate") && i + 1 < argc) {
-            fs = atoi(argv[++i]);
+            const char *rv = argv[++i];
+            char *rend = NULL;
+            long rn = strtol(rv, &rend, 10);
+            if (!rend || *rend != '\0' || rn < 1000) {
+                fprintf(stderr, "hurusat: invalid --rate '%s' (integer >= 1000)\n", rv);
+                return 2;
+            }
+            fs = (int)rn;
         } else if (!strcmp(argv[i], "--raw")) raw = 1;
         else if (!strcmp(argv[i], "--emit-conf")) emit = 1;
         else if (!strcmp(argv[i], "--plugin") && i + 1 < argc) plugin = argv[++i];

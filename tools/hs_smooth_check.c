@@ -342,6 +342,66 @@ int main(void)
         free(st);
     }
 
+    /* 11. a live bands 4 -> 2 -> 4 round trip must not replay stale
+     * alignment-allpass state: band 0 keeps running through bands = 2,
+     * so the split-2 allpasses it passes through (s->ap[0][2]) are frozen
+     * while bands = 2 (only split 0 is live) and must be cleared on the
+     * way back. Before the ap[band][split] fix this burst at peak ~0.024
+     * on silence (the 1 -> 4 case above cleaned every band, masking it). */
+    {
+        HsState *st = malloc(sizeof(HsState));
+        if (!st) { perror("malloc"); exit(2); }
+        HsPreset q;
+        base_preset(&q, HS_TUBE_JUICY);
+        q.bands = 4;
+        q.oversample = 1;
+        q.cross_hz[0] = 300.0f; q.cross_hz[1] = 1200.0f; q.cross_hz[2] = 4000.0f;
+        for (int b = 0; b < 4; ++b) { q.band[b].drive_db = 18.0f; q.band[b].mix = 1.0f; }
+        hs_init(st, FS, 2);
+        hs_apply(st, &q);
+        hs_apply_rt(st, &q);
+        const int blk = 64;
+        float *buf = malloc(sizeof(float) * 2 * blk);
+        if (!buf) { perror("malloc"); exit(2); }
+        double ph = 0.0;
+        for (int k = 0; k < 750; ++k) {
+            for (int n = 0; n < blk; ++n) {
+                float v = 0.5f * (float)sin(ph);
+                ph += 2.0 * M_PI * 1000.0 / FS;
+                buf[2 * n] = buf[2 * n + 1] = v;
+            }
+            hs_process(st, buf, blk);
+        }
+        HsPreset two = q;
+        two.bands = 2;
+        hs_apply_rt(st, &two);
+        for (int k = 0; k < 750; ++k) {
+            memset(buf, 0, sizeof(float) * 2 * blk);
+            hs_process(st, buf, blk);
+        }
+        HsPreset back = q;
+        back.bands = 4;
+        hs_apply_rt(st, &back);
+        float peak = 0.0f;
+        for (int k = 0; k < 64; ++k) {
+            memset(buf, 0, sizeof(float) * 2 * blk);
+            hs_process(st, buf, blk);
+            for (int i = 0; i < 2 * blk; ++i) {
+                float a = fabsf(buf[i]);
+                if (a > peak) peak = a;
+            }
+        }
+        int ok = peak < 1e-4f;
+        printf("%-34s silence tail peak=%.6f  %s\n",
+               "bands 4 -> 2 -> 4 stale ap", (double)peak, ok ? "PASS" : "FAIL");
+        if (!ok) {
+            ++fails;
+            printf("  !! bands 4 -> 2 -> 4 replayed stale allpass audio\n");
+        }
+        free(buf);
+        free(st);
+    }
+
     printf("\n%s (%d failure%s)\n", fails ? "HS SMOOTH CHECK FAILED" : "all hurusat smoothing checks passed",
            fails, fails == 1 ? "" : "s");
     return fails ? 1 : 0;
