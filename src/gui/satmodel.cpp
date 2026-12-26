@@ -40,6 +40,8 @@ QVariantMap bandToMap(const HsPreset &p, int b)
     m.insert(QStringLiteral("dyn_rel"), (double)bp.dyn_release_ms);
     m.insert(QStringLiteral("lfo"), (double)bp.lfo);
     m.insert(QStringLiteral("ef"), (double)bp.ef);
+    m.insert(QStringLiteral("lfo_mix"), (double)bp.lfo_mix);
+    m.insert(QStringLiteral("ef_mix"), (double)bp.ef_mix);
     m.insert(QStringLiteral("lo"), (double)lo);
     m.insert(QStringLiteral("hi"), (double)hi);
     return m;
@@ -321,6 +323,8 @@ void SatModel::setBandValue(int index, const QString &key, double value)
     else if (key == QLatin1String("dyn_rel")) bp.dyn_release_ms = (float)value;
     else if (key == QLatin1String("lfo")) bp.lfo = (float)value;
     else if (key == QLatin1String("ef")) bp.ef = (float)value;
+    else if (key == QLatin1String("lfo_mix")) bp.lfo_mix = (float)value;
+    else if (key == QLatin1String("ef_mix")) bp.ef_mix = (float)value;
     else return;
     m_loadedPreset.clear();
     commit(true);

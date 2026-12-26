@@ -570,6 +570,8 @@ static void hs_blend_preset(HsPreset *d, const HsPreset *t, float a)
         BL(band[b].dyn_attack_ms); BL(band[b].dyn_release_ms);
         BL(band[b].lfo); /* blends like drive */
         BL(band[b].ef); /* blends like drive */
+        BL(band[b].lfo_mix); /* blends like drive */
+        BL(band[b].ef_mix); /* blends like drive */
         d->band[b].style = t->band[b].style;
     }
     d->bands = t->bands;
@@ -612,7 +614,9 @@ static int hs_preset_converged(const HsPreset *d, const HsPreset *t)
             fabsf(d->band[b].dyn_attack_ms - t->band[b].dyn_attack_ms) > 1e-2f ||
             fabsf(d->band[b].dyn_release_ms - t->band[b].dyn_release_ms) > 1e-2f ||
             fabsf(d->band[b].lfo - t->band[b].lfo) > 1e-4f ||
-            fabsf(d->band[b].ef - t->band[b].ef) > 1e-4f)
+            fabsf(d->band[b].ef - t->band[b].ef) > 1e-4f ||
+            fabsf(d->band[b].lfo_mix - t->band[b].lfo_mix) > 1e-4f ||
+            fabsf(d->band[b].ef_mix - t->band[b].ef_mix) > 1e-4f)
             return 0;
     }
     return 1;
@@ -968,17 +972,37 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
      * interpolated per sample across the block: no zipper, and a grid
      * block's values depend only on the global sample index, not on how
      * the host chunked its calls. With every band's lfo at 0 this whole
-     * path is skipped and the gains above are used unchanged. */
+     * path is skipped and the gains above are used unchanged.
+     *
+     * The same grid carries the modulation matrix's mix destination:
+     *   mix_eff_b(t) = clamp(band.mix + lfo_mix * lfo_value
+     *                        + ef_mix * ef_value_b, 0, 1)
+     * clamped at the block boundaries and then linearly interpolated
+     * across the block exactly like the effective drive (the LFO term
+     * rides this path, the EF term the EF path below, with the same
+     * one-block causal lag as the EF drive term). With every amount at
+     * 0 the mix paths are skipped and mix[b] above is used unchanged. */
     int mod_active = 0;
     int ef_active = 0;
+    int lfo_mix_active = 0;
+    int ef_mix_active = 0;
     for (int b = 0; b < nb; ++b) {
         if (p->band[b].lfo != 0.0f) mod_active = 1;
         if (p->band[b].ef != 0.0f) ef_active = 1;
+        if (p->band[b].lfo_mix != 0.0f) lfo_mix_active = 1;
+        if (p->band[b].ef_mix != 0.0f) ef_mix_active = 1;
     }
+    /* The EF (per-channel) boundary path carries both destinations
+     * whenever either EF amount is on; the LFO-only path below runs
+     * only when no EF amount is on. */
+    const int ef_path_active = ef_active || ef_mix_active;
+    const int mix_mod_active = lfo_mix_active || ef_mix_active;
     float drv_s[HS_CTRL][HS_MAX_BANDS], eff_s[HS_CTRL][HS_MAX_BANDS];
-    /* Per-channel EF+LFO drive values (only filled when ef_active). */
+    float mix_s[HS_CTRL][HS_MAX_BANDS];
+    /* Per-channel EF+LFO drive/mix values (only filled when ef_path_active). */
     float drv_es[HS_CTRL][HS_MAX_BANDS][HS_MAX_CH];
     float eff_es[HS_CTRL][HS_MAX_BANDS][HS_MAX_CH];
+    float mix_es[HS_CTRL][HS_MAX_BANDS][HS_MAX_CH];
     const double lfo_inc = (double)p->lfo_rate / (double)s->fs;
     /* A rate change re-anchors the closed-form phase at the current
      * sample (phase itself is continuous), so a blended rate slews the
@@ -988,7 +1012,7 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
         s->lfo_anchor_phase = s->lfo_phase;
         s->lfo_anchor_rate = p->lfo_rate;
     }
-    if (mod_active && !ef_active) {
+    if ((mod_active || lfo_mix_active) && !ef_path_active) {
         int i = 0;
         while (i < frames) {
             unsigned long long gpos = s->lfo_pos + (unsigned long long)i;
@@ -1003,6 +1027,7 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
                                                      lfo_inc));
             float drv0[HS_MAX_BANDS], drv1[HS_MAX_BANDS];
             float eff0[HS_MAX_BANDS], eff1[HS_MAX_BANDS];
+            float mix0[HS_MAX_BANDS], mix1[HS_MAX_BANDS];
             for (int b = 0; b < nb; ++b) {
                 double amt = (double)p->band[b].lfo;
                 double e0 = clampd((double)p->band[b].drive_db + amt * 12.0 * v0,
@@ -1013,12 +1038,19 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
                 eff1[b] = (float)e1;
                 drv0[b] = powf(10.0f, eff0[b] / 20.0f);
                 drv1[b] = powf(10.0f, eff1[b] / 20.0f);
+                /* mix at the boundaries (ef_mix is 0 on this path) */
+                double mamt = (double)p->band[b].lfo_mix;
+                mix0[b] = (float)clampd((double)p->band[b].mix + mamt * v0,
+                                        0.0, 1.0);
+                mix1[b] = (float)clampd((double)p->band[b].mix + mamt * v1,
+                                        0.0, 1.0);
             }
             for (int k = 0; k < seg; ++k) {
                 float t = (float)(off + k) / (float)HS_CTRL;
                 for (int b = 0; b < nb; ++b) {
                     drv_s[i + k][b] = drv0[b] + (drv1[b] - drv0[b]) * t;
                     eff_s[i + k][b] = eff0[b] + (eff1[b] - eff0[b]) * t;
+                    mix_s[i + k][b] = mix0[b] + (mix1[b] - mix0[b]) * t;
                 }
             }
             i += seg;
@@ -1042,9 +1074,14 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
      * The boundary values are kept in the state (ef_drv0/1, ef_eff0/1,
      * keyed by ef_mod_block) so a host chunk that starts mid-block reuses
      * the values computed at that block's start: chunk-size invariance.
-     * With every band's ef at 0 this path is skipped entirely and the
-     * LFO/static gains above are used unchanged (bit-identical). */
-    if (ef_active) {
+     * The effective mix rides the same recompute (ef_mix0/1, computed
+     * unconditionally in it so a mix amount raised mid-render by an rt
+     * blend never reads a stale boundary): the LFO part interpolates
+     * v0->v1 ahead, the EF part ef_prev->ef_cur behind, exactly like
+     * the drive terms beside it. With every band's ef and ef_mix at 0
+     * this path is skipped entirely and the LFO/static gains above are
+     * used unchanged (bit-identical). */
+    if (ef_path_active) {
         int i = 0;
         while (i < frames) {
             unsigned long long gpos = s->lfo_pos + (unsigned long long)i;
@@ -1076,6 +1113,16 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
                         s->ef_eff1[b][c] = (float)e1;
                         s->ef_drv0[b][c] = powf(10.0f, s->ef_eff0[b][c] / 20.0f);
                         s->ef_drv1[b][c] = powf(10.0f, s->ef_eff1[b][c] / 20.0f);
+                        double m0 = clampd((double)p->band[b].mix
+                                           + (double)p->band[b].lfo_mix * v0
+                                           + (double)p->band[b].ef_mix * ef_prev,
+                                           0.0, 1.0);
+                        double m1 = clampd((double)p->band[b].mix
+                                           + (double)p->band[b].lfo_mix * v1
+                                           + (double)p->band[b].ef_mix * ef_cur,
+                                           0.0, 1.0);
+                        s->ef_mix0[b][c] = (float)m0;
+                        s->ef_mix1[b][c] = (float)m1;
                         s->ef_prev_value[b][c] = ef_cur;
                         s->ef_prev_valid[b][c] = 1;
                     }
@@ -1090,6 +1137,8 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
                             + (s->ef_drv1[b][c] - s->ef_drv0[b][c]) * t;
                         eff_es[i + k][b][c] = s->ef_eff0[b][c]
                             + (s->ef_eff1[b][c] - s->ef_eff0[b][c]) * t;
+                        mix_es[i + k][b][c] = s->ef_mix0[b][c]
+                            + (s->ef_mix1[b][c] - s->ef_mix0[b][c]) * t;
                     }
             }
             i += seg;
@@ -1201,14 +1250,23 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
                     const float coef = a > bc->ef_env ? s->ef_att[b] : s->ef_rel[b];
                     bc->ef_env = a + coef * (bc->ef_env - a);
                 }
-                const float drv_b = ef_active ? drv_es[n][b][c]
+                const float drv_b = ef_path_active ? drv_es[n][b][c]
                                   : (mod_active ? drv_s[n][b] : drv[b]);
-                const float eff_b = ef_active ? eff_es[n][b][c]
+                const float eff_b = ef_path_active ? eff_es[n][b][c]
                                   : (mod_active ? eff_s[n][b] : bp->drive_db);
+                /* Effective mix (modulation matrix): the modulated value
+                 * replaces the static mix everywhere mix is used below --
+                 * the wet/dry blend, and the > 0 gate that decides whether
+                 * the shaper runs at all (solo-muted bands included) --
+                 * while level and the dynamics gain after the blend are
+                 * untouched, exactly as for a static mix change. */
+                const float mix_b = mix_mod_active
+                    ? (ef_path_active ? mix_es[n][b][c] : mix_s[n][b])
+                    : mix[b];
                 if (p->solo >= 0 && p->solo != b) {
                     /* keep filter/shaper states moving for a click-free solo,
                      * but do not contribute to the output */
-                    if (bp->style != HS_CLEAN && mix[b] > 0.0f) {
+                    if (bp->style != HS_CLEAN && mix_b > 0.0f) {
                         (void)frac_delay(bc, band_in, s->dry_lat);
                         (void)band_shape_os(bc, band_in * drv_b, bp->style,
                                             eff_b, stages);
@@ -1227,7 +1285,7 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
                     dry = frac_delay(bc, in, s->dry_lat);
                 }
                 float proc = dry;
-                if (bp->style != HS_CLEAN && mix[b] > 0.0f) {
+                if (bp->style != HS_CLEAN && mix_b > 0.0f) {
                     proc = band_shape_os(bc, in * drv_b, bp->style,
                                          eff_b, stages);
                     /* DC blocker (removes asymmetry offset / rectify DC) */
@@ -1241,11 +1299,11 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
                     for (int t = 0; t < 4; ++t)
                         proc = bq_tick(&s->tone_c[b][t], &bc->tone[t], proc);
                 } else {
-                    /* mix == 0 with a style: keep tone state fed by dry */
+                    /* mix_eff == 0 with a style: keep tone fed by dry */
                     for (int t = 0; t < 4; ++t)
                         proc = bq_tick(&s->tone_c[b][t], &bc->tone[t], proc);
                 }
-                float y = (dry * (1.0f - mix[b]) + proc * mix[b]) * lvl[b];
+                float y = (dry * (1.0f - mix_b) + proc * mix_b) * lvl[b];
                 if (s->dyn_dir[b] != 0) {
                     const float a = fabsf(band_in);
                     const float coef = (a > bc->dyn_env) ? s->dyn_att[b] : s->dyn_rel[b];

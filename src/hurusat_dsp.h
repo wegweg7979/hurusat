@@ -63,6 +63,13 @@ typedef struct {
      * as ef * 12 dB * ef_value next to the LFO term (same clamp; see
      * hs_process_chunk) */
     float ef;             /* -1..+1 (0 = off) */
+    /* Per-band mix-modulation amounts (the modulation matrix: sources
+     * LFO/EF x destinations drive/mix): how much the global LFO / this
+     * band's envelope follower modulate the band's dry/wet mix, added
+     * directly in mix units and clamped with the sum to 0..1 (see
+     * hs_process_chunk). Defaults 0 = off. */
+    float lfo_mix;        /* -1..+1 (0 = off) */
+    float ef_mix;         /* -1..+1 (0 = off) */
 } HsBandParam;
 
 #define HS_STEREO_LR 0  /* channels run as L/R (default, existing behaviour) */
@@ -224,6 +231,11 @@ typedef struct {
     int ef_prev_valid[HS_MAX_BANDS][HS_MAX_CH];
     float ef_drv0[HS_MAX_BANDS][HS_MAX_CH], ef_drv1[HS_MAX_BANDS][HS_MAX_CH];
     float ef_eff0[HS_MAX_BANDS][HS_MAX_CH], ef_eff1[HS_MAX_BANDS][HS_MAX_CH];
+    /* Effective-mix boundary values for the EF path, computed in the same
+     * recompute as ef_drv0/1 (so the EF mix term lags a block exactly like
+     * the EF drive term): clamp(mix + lfo_mix*lfo_value +
+     * ef_mix*ef_value) at the two grid boundaries. */
+    float ef_mix0[HS_MAX_BANDS][HS_MAX_CH], ef_mix1[HS_MAX_BANDS][HS_MAX_CH];
     unsigned long long ef_mod_block;
     /* Global LFO phase: cycles at lfo_pos (samples since reset) and the
      * sample index itself. lfo_pos is zeroed by hs_init/hs_apply and is a
@@ -249,12 +261,12 @@ void hs_apply(HsState *s, const HsPreset *p);
 /* Same as hs_apply but smooths preset changes: topology (style/bands/oversample/
  * slope/stereo/linear_phase/solo/per-band style, and crossover frequencies
  * while linear_phase is on) applies instantly; other parameters blend over ~10 ms
- * and tone/crossover/feedback coefficients slew over ~5 ms (per-band lfo
- * and ef amounts and lfo_rate blend like drive; ef_attack_ms/ef_release_ms
- * blend like the dynamics times; lfo_shape switches instantly, like
- * style). The first call after init applies instantly, matching the
- * CLI/harness. The LFO phase is never reset by this path, topology
- * switches included. */
+ * and tone/crossover/feedback coefficients slew over ~5 ms (per-band lfo,
+ * ef, lfo_mix and ef_mix amounts and lfo_rate blend like drive;
+ * ef_attack_ms/ef_release_ms blend like the dynamics times; lfo_shape
+ * switches instantly, like style). The first call after init applies
+ * instantly, matching the CLI/harness. The LFO phase is never reset
+ * by this path, topology switches included. */
 void hs_apply_rt(HsState *s, const HsPreset *p);
 /* Process `frames` interleaved frames in place. */
 void hs_process(HsState *s, float *buf, int frames);

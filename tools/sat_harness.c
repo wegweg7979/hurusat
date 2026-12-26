@@ -2331,6 +2331,455 @@ static void test_ef(void)
     }
 }
 
+/* ---- modulation matrix: LFO/EF -> drive/mix -------------------------------- */
+
+static HsPreset matrix_preset(float drive, float base_mix)
+{
+    HsPreset p = base_preset(HS_TUBE_JUICY, drive, 4);
+    p.lfo_shape = HS_LFO_SINE;
+    p.lfo_rate = 2.0f;
+    p.band[0].mix = base_mix;
+    return p;
+}
+
+static void test_mod_matrix(void)
+{
+    const double amp_m6 = pow(10.0, -6.0 / 20.0);
+    const double amp_m24 = pow(10.0, -24.0 / 20.0);
+    double seq[LFO_NWIN], seq2[LFO_NWIN];
+    double static_mix1 = 0.0, static_mix0 = 0.0;
+
+    /* --- zeros identity: explicit 0 amounts with odd rate/shape/times
+     * are bit-identical to the defaults (no mix path runs) --- */
+    {
+        enum { N = 16384 };
+        static float a[2 * N], b[2 * N];
+        make_sine(a, N, 1000.0, -12.0);
+        memcpy(b, a, sizeof(a));
+        HsPreset p = matrix_preset(12.0f, 0.5f);
+        p.lfo_shape = HS_LFO_SQUARE; p.lfo_rate = 7.3f;
+        p.ef_attack_ms = 77.0f; p.ef_release_ms = 999.0f;
+        p.band[0].lfo = 0.0f; p.band[0].ef = 0.0f;
+        p.band[0].lfo_mix = 0.0f; p.band[0].ef_mix = 0.0f;
+        HsState st;
+        setup(&st, &p);
+        hs_process(&st, a, N);
+        HsPreset q = matrix_preset(12.0f, 0.5f);
+        q.lfo_shape = HS_LFO_SINE; q.lfo_rate = 1.0f;
+        setup(&st, &q);
+        hs_process(&st, b, N);
+        double d = max_diff(a, b, 2 * N);
+        printf("     mix-mod explicit zeros (square 7.3 Hz, ef 77/999) vs defaults: max diff %.3g\n", d);
+        check(d == 0.0, "lfo_mix/ef_mix 0 is bit-identical regardless of rate/shape/ef times");
+    }
+
+    /* --- LFO -> mix, base 0: only the positive half-cycle wets --- */
+    {
+        HsPreset p = matrix_preset(12.0f, 0.0f);
+        p.band[0].lfo_mix = 1.0f;
+        lfo_windows(&p, seq, LFO_NWIN, 0, NULL);
+        print_seq("sine 2 Hz lfo_mix +1 base mix 0 (drive 12)", seq, LFO_NWIN);
+        HsPreset s1 = matrix_preset(12.0f, 1.0f);
+        lfo_windows(&s1, &static_mix1, 1, 0, NULL);
+        HsPreset s0 = matrix_preset(12.0f, 0.0f);
+        lfo_windows(&s0, &static_mix0, 1, 0, NULL);
+        int kmax = seq_arg(seq, LFO_NWIN, 1), kmin = seq_arg(seq, LFO_NWIN, 0);
+        int dom = 1;
+        for (int b2 = 2; b2 < LFO_NWIN / 2; ++b2)
+            if (seq_dft_mag(seq, LFO_NWIN, b2) > seq_dft_mag(seq, LFO_NWIN, dom))
+                dom = b2;
+        printf("     base0 lfo_mix+1: peak %.2f%% (win %d, mod20 %d) trough %.2f%% "
+               "(win %d, mod20 %d); win3 @phase.25(v=%+.2f,mix=1) %.2f%% vs static mix1 %.2f%% "
+               "(x%.2f), static mix0 %.3f%%; DFT bin1 %.3f bin2 %.3f bin3 %.3f bin4 %.3f "
+               "bin6 %.3f, dominant %d (%.0f Hz)\n",
+               seq[kmax], kmax, kmax % 20, seq[kmin], kmin, kmin % 20,
+               lfo_shape_value(HS_LFO_SINE, 0.25), seq[3], static_mix1,
+               seq[3] / static_mix1, static_mix0,
+               seq_dft_mag(seq, LFO_NWIN, 1), seq_dft_mag(seq, LFO_NWIN, 2),
+               seq_dft_mag(seq, LFO_NWIN, 3), seq_dft_mag(seq, LFO_NWIN, 4),
+               seq_dft_mag(seq, LFO_NWIN, 6), dom,
+               dom * (double)FS / (LFO_NWIN * LFO_WIN));
+        check(dom == 2, "LFO->mix base0: dominant DFT component of the window sequence is 2 Hz");
+        /* the trough is a flat zero plateau (half the cycle is clamped
+         * dry), so argmin lands on its first tie; assert the known
+         * phases instead: win3 (phase .25) at the peak, win13 (.75) dry */
+        check(seq[3] > 0.9 * seq[kmax] && seq[13] < 0.2 * seq[3],
+              "LFO->mix base0: win3 (phase .25) peaks, win13 (.75) is dry (positive half only)");
+        check(seq[3] / static_mix1 > 0.65 && seq[3] / static_mix1 < 1.5,
+              "LFO->mix base0 at phase 0.25 matches static mix=1 THD");
+        check(seq[kmin] < 0.2 * seq[kmax],
+              "LFO->mix base0: clamped negative half-cycle returns to (near) dry THD");
+    }
+
+    /* --- LFO -> mix, base 0.5: full 0..1 swing both ways --- */
+    {
+        HsPreset p = matrix_preset(12.0f, 0.5f);
+        p.band[0].lfo_mix = 1.0f;
+        lfo_windows(&p, seq2, LFO_NWIN, 0, NULL);
+        print_seq("sine 2 Hz lfo_mix +1 base mix 0.5 (drive 12)", seq2, LFO_NWIN);
+        int kmax = seq_arg(seq2, LFO_NWIN, 1), kmin = seq_arg(seq2, LFO_NWIN, 0);
+        int dom = 1;
+        for (int b2 = 2; b2 < LFO_NWIN / 2; ++b2)
+            if (seq_dft_mag(seq2, LFO_NWIN, b2) > seq_dft_mag(seq2, LFO_NWIN, dom))
+                dom = b2;
+        printf("     base0.5 lfo_mix+1: peak %.2f%% (mod20 %d) trough %.2f%% (mod20 %d); "
+               "win3 (mix~1) %.2f%% vs static mix1 %.2f%% (x%.2f); win13 (mix=0) %.3f%% "
+               "vs static mix0 %.3f%%; DFT dominant %d (%.0f Hz)\n",
+               seq2[kmax], kmax % 20, seq2[kmin], kmin % 20,
+               seq2[3], static_mix1, seq2[3] / static_mix1,
+               seq2[13], static_mix0, dom,
+               dom * (double)FS / (LFO_NWIN * LFO_WIN));
+        check(dom == 2, "LFO->mix base0.5: dominant DFT component is 2 Hz (full swing)");
+        /* mix clamps at 1 for a stretch around the peak (flat plateau,
+         * argmax is its first tie), so assert known phases: win3 at
+         * mix~1, win13 at mix=0 */
+        check(seq2[3] > 0.9 * seq2[kmax] && seq2[13] < 0.2 * seq2[3],
+              "LFO->mix base0.5: win3 (mix~1) peaks, win13 (mix=0) is dry (both ways)");
+        check(seq2[3] / static_mix1 > 0.65 && seq2[3] / static_mix1 < 1.5 &&
+              seq2[13] < 0.2 * seq2[kmax],
+              "LFO->mix base0.5: peak matches static mix=1, trough returns to dry");
+    }
+
+    /* --- negative lfo_mix inverts the phase --- */
+    {
+        HsPreset p = matrix_preset(12.0f, 0.0f);
+        p.band[0].lfo_mix = -1.0f;
+        double neg[LFO_NWIN];
+        lfo_windows(&p, neg, LFO_NWIN, 0, NULL);
+        int kmax = seq_arg(neg, LFO_NWIN, 1), kmin = seq_arg(neg, LFO_NWIN, 0);
+        printf("     base0 lfo_mix-1: peak %.2f%% (mod20 %d) trough %.2f%% (mod20 %d)\n",
+               neg[kmax], kmax % 20, neg[kmin], kmin % 20);
+        /* known phases (plateau ties make argmin/argmax positions
+         * arbitrary): win13 (phase .75) now peaks, win3 (.25) is dry */
+        check(neg[13] > 0.9 * neg[kmax] && neg[3] < 0.2 * neg[13],
+              "negative lfo_mix: win13 peaks / win3 dry (swapped half a period vs +1)");
+    }
+
+    /* --- EF -> mix, steady state: mix_eff = ef_value at each level --- */
+    {
+        double env6 = 0.0, env24 = 0.0;
+        HsPreset p = matrix_preset(12.0f, 0.0f);
+        p.band[0].ef_mix = 1.0f;
+        p.ef_attack_ms = 10.0f; p.ef_release_ms = 150.0f;
+        double t6 = ef_steady_thd(&p, -6.0, &env6);
+        double t24 = ef_steady_thd(&p, -24.0, &env24);
+        double v6 = ef_value_of(env6), v24 = ef_value_of(env24);
+        HsPreset q6 = matrix_preset(12.0f, (float)v6);
+        HsPreset q24 = matrix_preset(12.0f, (float)v24);
+        double s6 = ef_steady_thd(&q6, -6.0, NULL);
+        double s24 = ef_steady_thd(&q24, -24.0, NULL);
+        printf("     steady ef_mix+1 base0: -6 dBFS env %.3f efv/mix_eff %.3f THD %.2f%% "
+               "vs static mix %.3f %.2f%% (x%.2f); -24 dBFS env %.3f efv/mix %.3f "
+               "THD %.2f%% vs static %.3f %.2f%% (x%.2f)\n",
+               env6, v6, t6, v6, s6, t6 / s6, env24, v24, t24, v24, s24, t24 / s24);
+        check(t6 / s6 > 0.7 && t6 / s6 < 1.4 && t24 / s24 > 0.7 && t24 / s24 < 1.4,
+              "EF->mix steady: each level matches static mix = ef_value");
+        check(t6 > t24, "EF->mix steady: louder tone is wetter (higher THD)");
+    }
+
+    /* --- EF -> mix, negative: loud lowers the mix --- */
+    {
+        double env6 = 0.0, env24 = 0.0;
+        HsPreset p = matrix_preset(12.0f, 1.0f);
+        p.band[0].ef_mix = -1.0f;
+        p.ef_attack_ms = 10.0f; p.ef_release_ms = 150.0f;
+        double t6 = ef_steady_thd(&p, -6.0, &env6);
+        double t24 = ef_steady_thd(&p, -24.0, &env24);
+        double m6 = 1.0 - ef_value_of(env6), m24 = 1.0 - ef_value_of(env24);
+        HsPreset q6 = matrix_preset(12.0f, (float)m6);
+        HsPreset q24 = matrix_preset(12.0f, (float)m24);
+        double s6 = ef_steady_thd(&q6, -6.0, NULL);
+        double s24 = ef_steady_thd(&q24, -24.0, NULL);
+        printf("     steady ef_mix-1 base1: -6 dBFS mix_eff %.3f THD %.2f%% vs static "
+               "%.3f %.2f%% (x%.2f); -24 dBFS mix_eff %.3f THD %.2f%% vs static %.3f "
+               "%.2f%% (x%.2f)\n",
+               m6, t6, m6, s6, t6 / s6, m24, t24, m24, s24, t24 / s24);
+        check(t6 / s6 > 0.6 && t6 / s6 < 1.6 && t24 / s24 > 0.6 && t24 / s24 < 1.6,
+              "negative ef_mix: each level matches static mix = 1-ef_value");
+        check(t6 < t24, "negative ef_mix lowers mix when loud (loud THD below quiet)");
+    }
+
+    /* --- EF -> mix burst, attack: silence -> -6 dBFS, attack 40 ms --- */
+    {
+        const int lead = 4800, tone = 28800, total = lead + tone;
+        const int hop = 48; /* 1 ms */
+        float *buf = (float *)calloc((size_t)total * 2, sizeof(float));
+        if (!buf) { perror("calloc"); exit(2); }
+        for (int i = lead; i < total; ++i) {
+            float v = (float)(amp_m6 * sin(2.0 * M_PI * 1000.0 * (i - lead) / FS));
+            buf[2 * i] = v; buf[2 * i + 1] = v;
+        }
+        HsPreset p = matrix_preset(12.0f, 0.0f);
+        p.band[0].ef_mix = 1.0f;
+        p.band[0].ef = 0.0f;
+        p.ef_attack_ms = 40.0f; p.ef_release_ms = 150.0f;
+        HsState st;
+        setup(&st, &p);
+        int nhop = total / hop;
+        double *envtr = (double *)malloc(sizeof(double) * nhop);
+        if (!envtr) { perror("malloc"); exit(2); }
+        for (int h = 0; h < nhop; ++h) {
+            hs_process(&st, buf + (size_t)h * hop * 2, hop);
+            envtr[h] = st.bch[0][0].ef_env;
+        }
+        int h0 = lead / hop;
+        double env_settled = envtr[nhop - 1];
+        double lvl63s = env_settled * (1.0 - exp(-1.0));
+        double t63s = -1.0;
+        for (int i = h0 + 1; i < nhop; ++i) {
+            if (envtr[i - 1] < lvl63s && envtr[i] >= lvl63s) {
+                double f = (lvl63s - envtr[i - 1]) / (envtr[i] - envtr[i - 1] + 1e-30);
+                t63s = (i - 1 - h0 + f) * (1000.0 * hop / FS);
+                break;
+            }
+        }
+        printf("     ef_mix burst attack40: env 63%% of settled at %.1f ms; "
+               "settled env %.3f mix_eff %.3f\n", t63s, env_settled,
+               ef_value_of(env_settled));
+        printf("     attack mix curve every 20 ms (base mix 0, ef_mix 1, -6 dBFS):");
+        double first_thd = 0.0, last_thd = 0.0;
+        for (int k = 0; k < 10; ++k) {
+            int s = lead + k * 960;
+            int h = (s + 960) / hop - 1;
+            double thd = window_thd(buf, s, 960, 0);
+            if (k == 0) first_thd = thd;
+            if (k == 9) last_thd = thd;
+            printf("\n       +%3d ms env %.3f mix_eff %.3f THD %6.2f",
+                   k * 20, envtr[h], ef_value_of(envtr[h]), thd);
+        }
+        printf("\n");
+        /* mix_eff derived from the envelope trace at the window ends */
+        double m0v = ef_value_of(envtr[h0]);
+        double m20v = ef_value_of(envtr[h0 + 20]);
+        double m100v = ef_value_of(envtr[h0 + 100]);
+        printf("     attack mix_eff trace: +0 ms %.3f, +20 ms %.3f, +100 ms %.3f; "
+               "THD first 20 ms %.2f%%, +180 ms %.2f%%\n",
+               m0v, m20v, m100v, first_thd, last_thd);
+        check(t63s > 25.0 && t63s < 80.0,
+              "ef_mix attack 40 ms: envelope 63% time tracks ef_attack_ms");
+        check(m100v > m20v && m20v >= m0v && last_thd > first_thd,
+              "ef_mix burst: mix_eff (and THD) follow the envelope up after silence");
+        free(envtr);
+        free(buf);
+    }
+
+    /* --- EF -> mix burst, release: loud -> -24 dBFS, release 150 ms --- */
+    {
+        const int loud = 19200, quiet = FS, total = loud + quiet;
+        const int hop = 240; /* 5 ms */
+        float *buf = (float *)calloc((size_t)total * 2, sizeof(float));
+        if (!buf) { perror("calloc"); exit(2); }
+        for (int i = 0; i < total; ++i) {
+            double a = i < loud ? amp_m6 : amp_m24;
+            float v = (float)(a * sin(2.0 * M_PI * 1000.0 * i / FS));
+            buf[2 * i] = v; buf[2 * i + 1] = v;
+        }
+        HsPreset p = matrix_preset(12.0f, 0.0f);
+        p.band[0].ef_mix = 1.0f;
+        p.ef_attack_ms = 10.0f; p.ef_release_ms = 150.0f;
+        HsState st;
+        setup(&st, &p);
+        int nhop = total / hop;
+        double *envtr = (double *)malloc(sizeof(double) * nhop);
+        if (!envtr) { perror("malloc"); exit(2); }
+        for (int h = 0; h < nhop; ++h) {
+            hs_process(&st, buf + (size_t)h * hop * 2, hop);
+            envtr[h] = st.bch[0][0].ef_env;
+        }
+        int h0 = loud / hop;
+        double e_loud = envtr[h0 - 1], e_quiet = envtr[nhop - 1];
+        double t63s = -1.0;
+        for (int i = h0 + 1; i < nhop; ++i) {
+            double f1 = (envtr[i - 1] - e_quiet) / (e_loud - e_quiet);
+            double f2 = (envtr[i] - e_quiet) / (e_loud - e_quiet);
+            if (f1 > exp(-1.0) && f2 <= exp(-1.0)) {
+                double f = (exp(-1.0) - f1) / (f2 - f1 + 1e-30);
+                t63s = (i - 1 - h0 + f) * (1000.0 * hop / FS);
+                break;
+            }
+        }
+        double thd0 = window_thd(buf, loud, 960, 0);
+        double thd_settled = window_thd(buf, loud + 23040, 960, 0);
+        printf("     ef_mix release150: env falls to 37%% at %.1f ms (settled-normalised; "
+               "env %.3f -> %.3f, mix_eff %.3f -> %.3f); THD +0 ms %.2f%% -> settled %.2f%%\n",
+               t63s, e_loud, e_quiet, ef_value_of(e_loud), ef_value_of(e_quiet),
+               thd0, thd_settled);
+        printf("     release THD curve every 20 ms after the drop:");
+        for (int k = 0; k < 12; ++k)
+            printf("\n       +%3d ms THD %6.2f", k * 20,
+                   window_thd(buf, loud + k * 960, 960, 0));
+        printf("\n");
+        check(t63s > 80.0 && t63s < 250.0,
+              "ef_mix release 150 ms: envelope fall tracks ef_release_ms");
+        check(thd0 > 1.1 * thd_settled,
+              "ef_mix release: THD (mix_eff) falls as the envelope releases");
+        free(envtr);
+        free(buf);
+    }
+
+    /* --- both sources sum and clamp (square plateaus are observable) --- */
+    {
+        double env = 0.0;
+        HsPreset p = matrix_preset(12.0f, 0.8f);
+        p.lfo_shape = HS_LFO_SQUARE;
+        p.band[0].lfo_mix = 1.0f;
+        p.band[0].ef_mix = 1.0f;
+        p.ef_attack_ms = 10.0f; p.ef_release_ms = 150.0f;
+        double dummy = ef_steady_thd(&p, -12.0, &env);
+        (void)dummy;
+        double v = ef_value_of(env);
+        double sq[LFO_NWIN];
+        double peak = 0.0;
+        lfo_windows(&p, sq, LFO_NWIN, 0, &peak);
+        double minus_mix = 0.8 - 1.0 + v; /* - plateau, before clamp */
+        HsPreset qm = matrix_preset(12.0f, (float)minus_mix);
+        double thd_minus = 0.0;
+        lfo_windows(&qm, &thd_minus, 1, 0, NULL);
+        printf("     sum clamp base0.8 lfo_mix1 ef_mix1 (square, -12 dBFS): efv %.3f; "
+               "win3 (+ plateau, raw %.2f -> clamp 1) THD %.2f%% vs static mix1 %.2f%% "
+               "(x%.2f); win13 (- plateau, raw %.3f) THD %.2f%% vs static %.3f %.2f%% "
+               "(x%.2f); peak %.2f\n",
+               v, 0.8 + 1.0 + v, sq[3], static_mix1, sq[3] / static_mix1,
+               minus_mix, sq[13], minus_mix, thd_minus, sq[13] / thd_minus, peak);
+        check(peak > 0.0 && sq[3] / static_mix1 > 0.65 && sq[3] / static_mix1 < 1.5,
+              "sum clamp: +plateau clamps to mix 1 (matches static mix=1, no overshoot)");
+        check(sq[13] / thd_minus > 0.65 && sq[13] / thd_minus < 1.5,
+              "sum clamp: -plateau matches static mix = base-1+ef_value");
+        /* negative amounts at base 0 stay at 0 on the + plateau */
+        HsPreset n = matrix_preset(12.0f, 0.0f);
+        n.lfo_shape = HS_LFO_SQUARE;
+        n.band[0].lfo_mix = -1.0f;
+        n.band[0].ef_mix = -1.0f;
+        n.ef_attack_ms = 10.0f; n.ef_release_ms = 150.0f;
+        double nseq[LFO_NWIN];
+        double npeak = 0.0;
+        lfo_windows(&n, nseq, LFO_NWIN, 0, &npeak);
+        double plus_mix = 1.0 - v; /* - plateau for negative amounts */
+        HsPreset qp = matrix_preset(12.0f, (float)plus_mix);
+        double thd_plus = 0.0;
+        lfo_windows(&qp, &thd_plus, 1, 0, NULL);
+        printf("     sum clamp base0 lfo_mix-1 ef_mix-1 (square): win3 (+ plateau, raw "
+               "%.2f -> clamp 0) THD %.3f%% vs static mix0 %.3f%%; win13 (- plateau, "
+               "mix %.3f) THD %.2f%% vs static %.2f%% (x%.2f); peak %.2f\n",
+               -1.0 - v, nseq[3], static_mix0, plus_mix, nseq[13], thd_plus,
+               nseq[13] / (thd_plus + 1e-30), npeak);
+        check(npeak > 0.0 && nseq[3] < 0.2 * nseq[13],
+              "sum clamp: negative amounts at base 0 stay at dry (mix clamped to 0)");
+        check(nseq[13] / thd_plus > 0.65 && nseq[13] / thd_plus < 1.5,
+              "sum clamp: negative-sum plateau matches its static mix");
+    }
+
+    /* --- combined: drive modulation and mix modulation together --- */
+    {
+        HsPreset p = matrix_preset(12.0f, 0.5f);
+        p.band[0].lfo = 1.0f;
+        p.band[0].ef = 1.0f;
+        p.band[0].lfo_mix = 1.0f;
+        p.band[0].ef_mix = 1.0f;
+        p.ef_attack_ms = 10.0f; p.ef_release_ms = 150.0f;
+        double peak = 0.0;
+        lfo_windows(&p, seq, LFO_NWIN, 0, &peak);
+        double hi = seq[seq_arg(seq, LFO_NWIN, 1)];
+        double lo = seq[seq_arg(seq, LFO_NWIN, 0)];
+        printf("     combined lfo/ef -> drive+mix (all +1, base mix 0.5, -12 dBFS): "
+               "peak %.2f, window THD %.2f..%.2f%% (x%.2f)\n",
+               peak, lo, hi, hi / (lo + 1e-30));
+        check(peak > 0.0 && peak < 10.0 && hi / (lo + 1e-30) > 2.0,
+              "combined drive+mix modulation is finite, bounded and oscillating");
+    }
+
+    /* --- chunk-size invariance with all four amounts on --- */
+    {
+        enum { N = 48000 };
+        static float ref[2 * N], got[2 * N], input[2 * N];
+        HsPreset p = matrix_preset(12.0f, 0.5f);
+        p.band[0].lfo = 0.7f;
+        p.band[0].ef = 0.6f;
+        p.band[0].lfo_mix = 0.8f;
+        p.band[0].ef_mix = -0.4f;
+        p.ef_attack_ms = 25.0f; p.ef_release_ms = 180.0f;
+        make_sine(input, N, 1000.0, -12.0);
+        HsState st;
+        memcpy(ref, input, sizeof(ref));
+        setup(&st, &p);
+        hs_process(&st, ref, N);
+        memcpy(got, input, sizeof(got));
+        setup(&st, &p);
+        for (int pos = 0; pos < N; pos += 64)
+            hs_process(&st, got + 2 * pos, 64);
+        double d64 = max_diff(ref, got, 2 * N);
+        memcpy(got, input, sizeof(got));
+        setup(&st, &p);
+        for (int pos = 0; pos < N; ) {
+            int n = N - pos < 37 ? N - pos : 37;
+            hs_process(&st, got + 2 * pos, n);
+            pos += n;
+        }
+        double d37 = max_diff(ref, got, 2 * N);
+        printf("     matrix chunk invariance (all four on): 64-frame vs one call %.3g; "
+               "37-frame vs one call %.3g\n", d64, d37);
+        check(d64 == 0.0, "matrix chunk invariance: 64-frame chunks == one call (exact)");
+        check(d37 == 0.0, "matrix chunk invariance: 37-frame chunks == one call (exact)");
+    }
+
+    /* --- slopes x stereo x linear-phase with the matrix running --- */
+    {
+        static const int slopes[3] = { 12, 24, 48 };
+        int bad = 0;
+        double worst = 0.0;
+        for (int si = 0; si < 3; ++si)
+            for (int ms_mode = 0; ms_mode < 2; ++ms_mode)
+                for (int lin = 0; lin < 2; ++lin) {
+                    HsPreset p = matrix_preset(18.0f, 0.5f);
+                    p.band[0].lfo = 0.8f;
+                    p.band[0].ef = 0.9f;
+                    p.band[0].lfo_mix = 0.7f;
+                    p.band[0].ef_mix = -0.6f;
+                    p.slope = slopes[si];
+                    p.stereo = ms_mode ? HS_STEREO_MS : HS_STEREO_LR;
+                    p.linear_phase = lin;
+                    p.bands = 4;
+                    p.cross_hz[0] = 200; p.cross_hz[1] = 1500; p.cross_hz[2] = 6000;
+                    for (int b = 0; b < 4; ++b) p.band[b] = p.band[0];
+                    HsState st;
+                    setup(&st, &p);
+                    float buf[2 * 8192];
+                    srand(31337 + si * 13 + ms_mode * 3 + lin);
+                    for (int i = 0; i < 8192; ++i) {
+                        float v = ((float)rand() / RAND_MAX * 2.0f - 1.0f) * 0.5f;
+                        buf[2 * i] = v;
+                        buf[2 * i + 1] = 0.7f * v;
+                    }
+                    hs_process(&st, buf, 8192);
+                    for (int i = 0; i < 2 * 8192; ++i) {
+                        if (!isfinite(buf[i])) bad++;
+                        if (fabs((double)buf[i]) > worst) worst = fabs((double)buf[i]);
+                    }
+                }
+        printf("     matrix on all slopes x lr/ms x lin/min (4-band): peak %.2f\n", worst);
+        check(bad == 0 && worst < 20.0,
+              "matrix runs finite on every slope, in ms mode and linear-phase");
+    }
+
+    /* --- clamps and defaults --- */
+    {
+        HsPreset c;
+        hs_preset_default(&c);
+        c.band[0].lfo_mix = 5.0f; c.band[0].ef_mix = 5.0f;
+        hs_preset_clamp(&c);
+        check(c.band[0].lfo_mix == 1.0f && c.band[0].ef_mix == 1.0f,
+              "lfo_mix/ef_mix clamp high (+1)");
+        c.band[0].lfo_mix = -5.0f; c.band[0].ef_mix = -5.0f;
+        hs_preset_clamp(&c);
+        check(c.band[0].lfo_mix == -1.0f && c.band[0].ef_mix == -1.0f,
+              "lfo_mix/ef_mix clamp low (-1)");
+        HsPreset d;
+        hs_preset_default(&d);
+        check(d.band[0].lfo_mix == 0.0f && d.band[0].ef_mix == 0.0f,
+              "mix-mod defaults are 0 (off)");
+    }
+}
+
 static void test_preset_roundtrip(void)
 {
     HsPreset p;
@@ -2357,6 +2806,10 @@ static void test_preset_roundtrip(void)
     p.band[1].lfo = -0.5f;
     p.band[0].ef = 0.8f;
     p.band[1].ef = -0.4f;
+    p.band[0].lfo_mix = 0.65f;
+    p.band[1].lfo_mix = -0.45f;
+    p.band[0].ef_mix = -0.35f;
+    p.band[1].ef_mix = 0.55f;
     p.band[1].style = HS_CLEAN;
     p.band[1].mix = 0.5f;
     p.band[1].dyn = -0.35f;
@@ -2379,8 +2832,8 @@ static void test_preset_roundtrip(void)
         check(strstr(coll.buf, "linear_phase = on\n") != NULL,
               "print writes the linear_phase header key");
         char *band = strstr(coll.buf, "band = tape_warm");
-        check(band && strstr(band, "90.0 0.75 0.80\n") != NULL,
-              "printed band line ends dyn_rel then lfo then ef");
+        check(band && strstr(band, "90.0 0.75 0.80 0.65 -0.35\n") != NULL,
+              "printed band line ends dyn_rel, lfo, ef, lfo_mix, ef_mix");
         int ntok = 0;
         if (band) {
             char *nl = strchr(band, '\n');
@@ -2390,8 +2843,8 @@ static void test_preset_roundtrip(void)
                  tok = strtok_r(NULL, " ", &save))
                 ntok++;
         }
-        printf("     printed band line tokens: %d (band, =, 16 fields)\n", ntok);
-        check(band && ntok == 18, "print writes 16 band fields (18 tokens with 'band =')");
+        printf("     printed band line tokens: %d (band, =, 18 fields)\n", ntok);
+        check(band && ntok == 20, "print writes 18 band fields (20 tokens with 'band =')");
     }
     HsPreset q;
     char err[128] = "";
@@ -2411,6 +2864,10 @@ static void test_preset_roundtrip(void)
           "ef_attack_ms/ef_release_ms round-trip through preset save/parse");
     check(fabsf(q.band[0].ef - 0.8f) < 0.01f && fabsf(q.band[1].ef + 0.4f) < 0.01f,
           "per-band ef round-trips (16th band field)");
+    check(fabsf(q.band[0].lfo_mix - 0.65f) < 0.01f && fabsf(q.band[1].lfo_mix + 0.45f) < 0.01f,
+          "per-band lfo_mix round-trips incl. negative (17th band field)");
+    check(fabsf(q.band[0].ef_mix + 0.35f) < 0.01f && fabsf(q.band[1].ef_mix - 0.55f) < 0.01f,
+          "per-band ef_mix round-trips incl. negative (18th band field)");
     check(q.band[0].style == HS_TAPE_WARM && fabsf(q.band[0].drive_db - 14.0f) < 0.1f &&
           fabsf(q.band[0].bass_db + 2.0f) < 0.1f, "existing band fields round-trip");
     check(fabsf(q.band[0].feedback - 0.6f) < 0.002f &&
@@ -2450,6 +2907,8 @@ static void test_preset_roundtrip(void)
     check(ok && old.ef_attack_ms == 10.0f && old.ef_release_ms == 150.0f &&
           old.band[0].ef == 0.0f,
           "preset files without ef keys parse as 10/150 ms, ef 0");
+    check(ok && old.band[0].lfo_mix == 0.0f && old.band[0].ef_mix == 0.0f,
+          "old 8-field preset lines parse with lfo_mix/ef_mix 0");
     /* a 14-field band line (fb/dyn tail, no lfo) parses with lfo off */
     f = fopen(path, "w");
     if (f) {
@@ -2465,6 +2924,8 @@ static void test_preset_roundtrip(void)
           "old 14-field preset lines parse with lfo 0");
     check(ok && old14.band[0].ef == 0.0f,
           "old 14-field preset lines parse with ef 0");
+    check(ok && old14.band[0].lfo_mix == 0.0f && old14.band[0].ef_mix == 0.0f,
+          "old 14-field preset lines parse with lfo_mix/ef_mix 0");
     /* a 15-field band line (lfo tail, no ef) parses with ef 0 */
     f = fopen(path, "w");
     if (f) {
@@ -2477,6 +2938,21 @@ static void test_preset_roundtrip(void)
     remove(path);
     check(ok && fabsf(old15.band[0].lfo - 0.3f) < 0.01f && old15.band[0].ef == 0.0f,
           "old 15-field preset lines parse with lfo kept, ef 0");
+    check(ok && old15.band[0].lfo_mix == 0.0f && old15.band[0].ef_mix == 0.0f,
+          "old 15-field preset lines parse with lfo_mix/ef_mix 0");
+    /* a 16-field band line (ef tail, no mix modulation) parses mix amounts 0 */
+    f = fopen(path, "w");
+    if (f) {
+        fputs("band = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0 "
+              "0.100 900 0.20 -20.0 4.0 80.0 0.30 -0.60\n", f);
+        fclose(f);
+    }
+    HsPreset old16;
+    ok = hs_preset_parse_file(path, &old16, err, sizeof(err)) == 0;
+    remove(path);
+    check(ok && fabsf(old16.band[0].ef + 0.6f) < 0.01f &&
+          old16.band[0].lfo_mix == 0.0f && old16.band[0].ef_mix == 0.0f,
+          "old 16-field preset lines parse with ef kept, lfo_mix/ef_mix 0");
     /* explicit lfo keys parsing to the defaults == a file without them */
     f = fopen(path, "w");
     if (f) {
@@ -2495,6 +2971,9 @@ static void test_preset_roundtrip(void)
     check(ok && expl.ef_attack_ms == old.ef_attack_ms &&
           expl.ef_release_ms == old.ef_release_ms && expl.band[0].ef == old.band[0].ef,
           "explicit ef defaults == preset without the ef keys");
+    check(ok && expl.band[0].lfo_mix == old.band[0].lfo_mix &&
+          expl.band[0].ef_mix == old.band[0].ef_mix,
+          "old 16-field explicit zeros == preset without the mix-mod fields (lfo_mix/ef_mix 0)");
     HsPreset bad_slope = old;
     bad_slope.slope = 99;
     hs_preset_clamp(&bad_slope);
@@ -2571,6 +3050,7 @@ int main(void)
     printf("== dynamics\n");    test_dynamics();
     printf("== lfo\n");         test_lfo();
     printf("== envelope follower\n"); test_ef();
+    printf("== modulation matrix\n"); test_mod_matrix();
     printf("== presets\n");     test_preset_roundtrip();
     printf("== stability\n");   test_stability();
     printf(fails ? "\n%d FAILED\n" : "\nall checks passed\n", fails);

@@ -22,7 +22,7 @@ done
 echo "== feedback + dynamics CLI overrides print-config"
 ./hurusat --print-config --preset warm --feedback 0.6 --fb-freq 1800 \
     --dynamics 0.4 --dyn-thresh -22 --dyn-att 3 --dyn-rel 90 > "$tmp/fb.txt"
-grep -q 'band = .* 0\.600 1800 0\.40 -22\.0 3\.0 90\.0 0\.00 0\.00$' "$tmp/fb.txt" \
+grep -q 'band = .* 0\.600 1800 0\.40 -22\.0 3\.0 90\.0 0\.00 0\.00 0\.00 0\.00$' "$tmp/fb.txt" \
     || { echo "FAIL: fb/dyn values missing from print-config:"; cat "$tmp/fb.txt"; exit 1; }
 echo "ok  fb/dyn overrides appear in print-config"
 
@@ -78,7 +78,7 @@ grep -q '^lfo_rate = 2\.5$' "$tmp/lfo.txt" \
     || { echo "FAIL: --lfo-rate 2.5 missing from print-config:"; cat "$tmp/lfo.txt"; exit 1; }
 grep -q '^lfo_shape = saw$' "$tmp/lfo.txt" \
     || { echo "FAIL: --lfo-shape saw missing from print-config:"; cat "$tmp/lfo.txt"; exit 1; }
-grep -q 'band = .* 0\.80 0\.00$' "$tmp/lfo.txt" \
+grep -q 'band = .* 0\.80 0\.00 0\.00 0\.00$' "$tmp/lfo.txt" \
     || { echo "FAIL: --lfo 0.8 (band 0, 15th field) missing:"; cat "$tmp/lfo.txt"; exit 1; }
 ./hurusat --print-config --preset warm > "$tmp/lfo_default.txt"
 grep -q '^lfo_rate = 1\.0$' "$tmp/lfo_default.txt" \
@@ -90,7 +90,7 @@ grep -q '^lfo_rate = 20\.0$' "$tmp/lfo_bad.txt" \
     || { echo "FAIL: invalid --lfo-rate 99 did not clamp to 20:"; cat "$tmp/lfo_bad.txt"; exit 1; }
 grep -q '^lfo_shape = sine$' "$tmp/lfo_bad.txt" \
     || { echo "FAIL: invalid --lfo-shape bogus did not clamp to sine:"; cat "$tmp/lfo_bad.txt"; exit 1; }
-grep -q 'band = .* 1\.00 0\.00$' "$tmp/lfo_bad.txt" \
+grep -q 'band = .* 1\.00 0\.00 0\.00 0\.00$' "$tmp/lfo_bad.txt" \
     || { echo "FAIL: invalid --lfo 5 did not clamp to 1.00:"; cat "$tmp/lfo_bad.txt"; exit 1; }
 echo "ok  --lfo/--lfo-rate/--lfo-shape appear in print-config; defaults 1.0/sine/0, invalid values clamp"
 
@@ -101,23 +101,35 @@ grep -q '^ef_attack_ms = 25\.0$' "$tmp/ef.txt" \
     || { echo "FAIL: --ef-attack 25 missing from print-config:"; cat "$tmp/ef.txt"; exit 1; }
 grep -q '^ef_release_ms = 300\.0$' "$tmp/ef.txt" \
     || { echo "FAIL: --ef-release 300 missing from print-config:"; cat "$tmp/ef.txt"; exit 1; }
-grep -q 'band = .* 0\.00 0\.80$' "$tmp/ef.txt" \
+grep -q 'band = .* 0\.00 0\.80 0\.00 0\.00$' "$tmp/ef.txt" \
     || { echo "FAIL: --ef 0.8 (band 0, 16th field) missing:"; cat "$tmp/ef.txt"; exit 1; }
 ./hurusat --print-config --preset warm > "$tmp/ef_default.txt"
 grep -q '^ef_attack_ms = 10\.0$' "$tmp/ef_default.txt" \
     || { echo "FAIL: preset without ef_attack_ms did not default to 10.0:"; cat "$tmp/ef_default.txt"; exit 1; }
 grep -q '^ef_release_ms = 150\.0$' "$tmp/ef_default.txt" \
     || { echo "FAIL: preset without ef_release_ms did not default to 150.0:"; cat "$tmp/ef_default.txt"; exit 1; }
-grep -q 'band = .* 0\.00 0\.00$' "$tmp/ef_default.txt" \
+grep -q 'band = .* 0\.00 0\.00 0\.00 0\.00$' "$tmp/ef_default.txt" \
     || { echo "FAIL: preset without ef did not default to 0.00:"; cat "$tmp/ef_default.txt"; exit 1; }
 ./hurusat --print-config --ef-attack 999 --ef-release 0 --ef 5 > "$tmp/ef_bad.txt"
 grep -q '^ef_attack_ms = 100\.0$' "$tmp/ef_bad.txt" \
     || { echo "FAIL: invalid --ef-attack 999 did not clamp to 100:"; cat "$tmp/ef_bad.txt"; exit 1; }
 grep -q '^ef_release_ms = 1\.0$' "$tmp/ef_bad.txt" \
     || { echo "FAIL: invalid --ef-release 0 did not clamp to 1:"; cat "$tmp/ef_bad.txt"; exit 1; }
-grep -q 'band = .* 1\.00$' "$tmp/ef_bad.txt" \
+grep -q 'band = .* 0\.00 1\.00 0\.00 0\.00$' "$tmp/ef_bad.txt" \
     || { echo "FAIL: invalid --ef 5 did not clamp to 1.00:"; cat "$tmp/ef_bad.txt"; exit 1; }
 echo "ok  --ef/--ef-attack/--ef-release appear in print-config; defaults 10/150/0, invalid values clamp"
+
+echo "== modulation-matrix CLI overrides (--lfo-mix/--ef-mix) + defaults/clamps"
+./hurusat --print-config --preset warm --lfo-mix 0.8 --ef-mix -0.4 > "$tmp/mixmod.txt"
+grep -q 'band = .* 0\.00 0\.00 0\.80 -0\.40$' "$tmp/mixmod.txt" \
+    || { echo "FAIL: --lfo-mix 0.8/--ef-mix -0.4 (band 0, 17th/18th fields) missing:"; cat "$tmp/mixmod.txt"; exit 1; }
+./hurusat --print-config --preset warm > "$tmp/mixmod_default.txt"
+grep -q 'band = .* 0\.00 0\.00 0\.00 0\.00$' "$tmp/mixmod_default.txt" \
+    || { echo "FAIL: preset without mix-mod amounts did not default to 0.00:"; cat "$tmp/mixmod_default.txt"; exit 1; }
+./hurusat --print-config --lfo-mix 5 --ef-mix -5 > "$tmp/mixmod_bad.txt"
+grep -q 'band = .* 0\.00 0\.00 1\.00 -1\.00$' "$tmp/mixmod_bad.txt" \
+    || { echo "FAIL: invalid --lfo-mix 5/--ef-mix -5 did not clamp to 1.00/-1.00:"; cat "$tmp/mixmod_bad.txt"; exit 1; }
+echo "ok  --lfo-mix/--ef-mix appear in print-config (negative ok); defaults 0, invalid values clamp"
 
 echo "== CLI raw: preset 'full' adds distortion to a 1 kHz tone"
 python3 - "$tmp" <<'PY'

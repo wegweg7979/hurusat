@@ -51,6 +51,8 @@ void hs_preset_default(HsPreset *p)
         bp->dyn_release_ms = 120.0f;
         bp->lfo = 0.0f;
         bp->ef = 0.0f;
+        bp->lfo_mix = 0.0f;
+        bp->ef_mix = 0.0f;
     }
 }
 
@@ -100,6 +102,8 @@ void hs_preset_clamp(HsPreset *p)
         bp->dyn_release_ms = clampf(bp->dyn_release_ms, 5.0f, 2000.0f);
         bp->lfo = clampf(bp->lfo, -1.0f, 1.0f);
         bp->ef = clampf(bp->ef, -1.0f, 1.0f);
+        bp->lfo_mix = clampf(bp->lfo_mix, -1.0f, 1.0f);
+        bp->ef_mix = clampf(bp->ef_mix, -1.0f, 1.0f);
     }
 }
 
@@ -185,12 +189,13 @@ int hs_preset_parse_file(const char *path, HsPreset *p, char *err, size_t errn)
             char st[64];
             float d = 6, m = 1, ba = 0, mi = 0, tr = 0, pr = 0, lv = 0;
             /* optional extension fields:
-             * feedback fb_freq dyn thresh att rel lfo ef */
+             * feedback fb_freq dyn thresh att rel lfo ef lfo_mix ef_mix */
             float fb = 0, fbf = 1200, dy = 0, dt = -24, da = 5, dr = 120, lf = 0, ef = 0;
+            float lm = 0, em = 0;
             int got = sscanf(val,
-                             "%63s %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f",
+                             "%63s %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f",
                              st, &d, &m, &ba, &mi, &tr, &pr, &lv,
-                             &fb, &fbf, &dy, &dt, &da, &dr, &lf, &ef);
+                             &fb, &fbf, &dy, &dt, &da, &dr, &lf, &ef, &lm, &em);
             if (got < 1) {
                 if (err) snprintf(err, errn, "%s:%d: band needs a style", path, lineno);
                 fclose(f);
@@ -219,6 +224,8 @@ int hs_preset_parse_file(const char *path, HsPreset *p, char *err, size_t errn)
             bp->dyn_release_ms = dr;
             bp->lfo = lf;
             bp->ef = ef;
+            bp->lfo_mix = lm;
+            bp->ef_mix = em;
         } else {
             if (err) snprintf(err, errn, "%s:%d: unknown key '%s'", path, lineno, key);
             fclose(f);
@@ -309,11 +316,12 @@ void hs_preset_print(const HsPreset *p, void (*out)(const char *line, void *ud),
         const HsBandParam *bp = &p->band[b];
         snprintf(line, sizeof(line),
                  "band = %s %.1f %.2f %.1f %.1f %.1f %.1f %.1f "
-                 "%.3f %.0f %.2f %.1f %.1f %.1f %.2f %.2f",
+                 "%.3f %.0f %.2f %.1f %.1f %.1f %.2f %.2f %.2f %.2f",
                  hs_style_name(bp->style), bp->drive_db, bp->mix, bp->bass_db,
                  bp->mid_db, bp->treble_db, bp->pres_db, bp->level_db,
                  bp->feedback, bp->fb_freq_hz, bp->dyn, bp->dyn_thresh_db,
-                 bp->dyn_attack_ms, bp->dyn_release_ms, bp->lfo, bp->ef);
+                 bp->dyn_attack_ms, bp->dyn_release_ms, bp->lfo, bp->ef,
+                 bp->lfo_mix, bp->ef_mix);
         out(line, ud);
     }
 }

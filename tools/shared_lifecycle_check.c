@@ -13,7 +13,8 @@
     fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
     fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
 
-/* HsBandParam / HsPreset as of HSU7 (schema 6, before the ef fields). */
+/* HsBandParam / HsPreset as of HSU8 (schema 7, before the lfo_mix/ef_mix
+ * fields; the ef fields are present). */
 typedef struct {
     int style;
     float drive_db;
@@ -30,6 +31,7 @@ typedef struct {
     float dyn_attack_ms;
     float dyn_release_ms;
     float lfo;
+    float ef;
 } LegacyHsBandParam;
 
 typedef struct {
@@ -41,6 +43,8 @@ typedef struct {
     int linear_phase;
     float lfo_rate;
     int lfo_shape;
+    float ef_attack_ms;
+    float ef_release_ms;
     float output_db;
     int solo;
     LegacyHsBandParam band[HS_MAX_BANDS];
@@ -67,9 +71,9 @@ static int write_legacy(const char *path)
     if (fd < 0) return -1;
     LegacyHs old;
     memset(&old, 0, sizeof(old));
-    old.magic = 0x48535537u; /* HSU7 */
+    old.magic = 0x48535538u; /* HSU8 */
     old.fs = 48000;
-    old.schema = 6;
+    old.schema = 7;
     old.seq = 11;
     old.preset.bands = 2;
     old.preset.oversample = 2;
@@ -78,12 +82,16 @@ static int write_legacy(const char *path)
     old.preset.linear_phase = HS_LINEAR_PHASE_ON;
     old.preset.lfo_rate = 2.5f;
     old.preset.lfo_shape = HS_LFO_TRI;
+    old.preset.ef_attack_ms = 27.0f;
+    old.preset.ef_release_ms = 333.0f;
     old.preset.output_db = -3.0f;
     old.preset.solo = -1;
     old.preset.band[0].feedback = 0.37f;
     old.preset.band[0].lfo = 0.33f;
+    old.preset.band[0].ef = 0.44f;
     old.preset.band[1].dyn = 0.4f;
     old.preset.band[1].lfo = -0.25f;
+    old.preset.band[1].ef = -0.55f;
     old.pseq = 5;
     old.running = 1;
     old.bypassed = 1;
@@ -137,7 +145,7 @@ static int backup_is_legacy(const char *bak)
     ssize_t n = read(fd, &old, sizeof(old));
     close(fd);
     if (n != (ssize_t)sizeof(old)) return 0;
-    return old.magic == 0x48535537u && old.preset.bands == 2
+    return old.magic == 0x48535538u && old.preset.bands == 2
         && old.preset.oversample == 2 && old.preset.slope == 48
         && old.preset.stereo == HS_STEREO_MS
         && old.preset.band[0].feedback == 0.37f
@@ -177,12 +185,17 @@ int main(void)
               sh->preset.band[0].lfo, sh->preset.band[1].lfo);
         CHECK(sh->preset.linear_phase == HS_LINEAR_PHASE_ON,
               "linear_phase migrated (%d)", sh->preset.linear_phase);
-        CHECK(sh->preset.band[0].ef == 0.0f && sh->preset.band[1].ef == 0.0f,
-              "ef amounts default to 0 after migrate (%.2f/%.2f)",
+        CHECK(sh->preset.band[0].ef == 0.44f && sh->preset.band[1].ef == -0.55f,
+              "ef amounts migrated (%.2f/%.2f)",
               sh->preset.band[0].ef, sh->preset.band[1].ef);
-        CHECK(sh->preset.ef_attack_ms == 10.0f && sh->preset.ef_release_ms == 150.0f,
-              "ef times default to 10/150 ms after migrate (%.1f/%.1f)",
+        CHECK(sh->preset.ef_attack_ms == 27.0f && sh->preset.ef_release_ms == 333.0f,
+              "ef times migrated (%.1f/%.1f)",
               sh->preset.ef_attack_ms, sh->preset.ef_release_ms);
+        CHECK(sh->preset.band[0].lfo_mix == 0.0f && sh->preset.band[1].lfo_mix == 0.0f &&
+              sh->preset.band[0].ef_mix == 0.0f && sh->preset.band[1].ef_mix == 0.0f,
+              "mix-mod amounts default to 0 after HSU8 migrate (%.2f/%.2f/%.2f/%.2f)",
+              sh->preset.band[0].lfo_mix, sh->preset.band[1].lfo_mix,
+              sh->preset.band[0].ef_mix, sh->preset.band[1].ef_mix);
         CHECK(sh->seq == 11, "seq not migrated (%u)", sh->seq);
         CHECK(sh->frames == 555001, "frames not migrated (%llu)", sh->frames);
         CHECK(sh->running == 1, "running not migrated (%d)", sh->running);

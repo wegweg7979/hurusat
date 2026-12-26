@@ -33,7 +33,8 @@ split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses;
      envelope-follower-modulated, see Modulation) -> oversampled waveshaper
      (halfband 95/31-tap)
      -> DC blocker (20 Hz) -> tone stack (bass/mid/treble/presence biquads)
-     -> level -> dry/wet mix -> dynamics gain (detector on the band input)
+     -> level -> dry/wet mix (LFO/EF-modulated too, see Modulation matrix)
+     -> dynamics gain (detector on the band input)
   -> sum -> output gain
 ```
 
@@ -141,8 +142,9 @@ split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses;
   moment is
   `clamp(band.drive_db + (band.lfo * lfo_value + band.ef * ef_value) * 12.0, 0, 36)`
   dB (the `ef` term is the envelope follower's, see the next bullet; with
-  every `ef` at 0 this reduces to the LFO-only formula), and only
-  the drive is modulated: the shaper receives that effective drive as its
+  every `ef` at 0 this reduces to the LFO-only formula; the mix
+  destination is the modulation matrix below), and the shaper receives
+  that effective drive as its
   `drive_db`, so its normalisation/makeup follows exactly as after a static
   drive change and levels stay roughly constant as the drive moves. With
   phase `p` in cycles (p = 0 at reset, advancing `rate/fs` per sample),
@@ -197,9 +199,10 @@ split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses;
   −60..0 dBFS window: `ef_db = 20·log10(max(env, 1e-9))`,
   `ef_value = clamp((ef_db + 60)/60, 0, 1)` (−60 dBFS → 0, −12 dBFS → 0.8,
   0 dBFS → 1). The effective drive is the combined formula in the LFO
-  bullet — both sources summed before the clamp — and only the drive is
-  modulated (the shaper's normalisation/makeup follows the effective
-  drive, as a static change would). The envelope runs per sample, but
+  bullet — both sources summed before the clamp — and the shaper's
+  normalisation/makeup follows the effective drive, as a static change
+  would (the mix destination is the modulation matrix below). The
+  envelope runs per sample, but
   the mapping to a drive value rides the LFO's 64-sample control grid:
   at a grid boundary the envelope accumulated up to that boundary is
   mapped once (one `log10f` + `powf` per band per channel per boundary,
@@ -243,6 +246,90 @@ split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses;
   at ≤36 dB and finite (peak 0.44). With every amount at 0 (or an old
   preset without the keys) the path is bit-identical to the build before
   this feature existed.
+- **Modulation matrix** (the two sources above → drive *and* mix): each
+  band carries four amounts, −1..+1, default 0 = off — `lfo` and `ef`
+  (drive, the 15th/16th band fields) plus `lfo_mix` and `ef_mix` (mix,
+  the new 17th/18th band fields):
+
+  | source \ destination | drive | mix |
+  |---|---|---|
+  | LFO (global, `lfo_rate`/`lfo_shape`) | `lfo` | `lfo_mix` |
+  | envelope follower (per band/channel) | `ef` | `ef_mix` |
+
+  The effective values of band *b* (channel *c* for the EF terms) are
+
+  ```
+  eff_drive_b = clamp(drive_db + (lfo*lfo_value + ef*ef_value_b,c) * 12, 0, 36) dB
+  mix_eff_b   = clamp(mix + lfo_mix*lfo_value + ef_mix*ef_value_b,c, 0, 1)
+  ```
+
+  Modulation adds directly in mix units: `lfo_mix` 1.0 at base mix 0.0
+  sweeps the mix over the positive half of the LFO cycle and clamps the
+  negative half to dry, at base 0.5 it sweeps the full 0..1, and a
+  negative amount inverts the phase. Both destinations ride exactly
+  the paths above — the same 64-sample control grid, clamped at the
+  block boundaries and linearly interpolated per sample, the EF terms
+  interpolating previous→current boundary values (≤1 block lag) while
+  the LFO terms interpolate ahead, boundary values cached in the state
+  so chunk sizes render identically, and no extra per-sample `powf`/
+  `log10f` (the EF boundary recompute derives drive *and* mix together;
+  on the LFO-only path the mix boundaries come from the same `v0`/`v1`
+  as the drive). `mix_eff` replaces the static mix everywhere mix is
+  used: the dry/wet blend and the `mix > 0` gate that decides whether
+  the shaper runs at all (solo-muted bands included, so a band whose
+  modulated mix falls to 0 freezes its shaper state exactly as a static
+  mix 0 does); level and the dynamics gain after the blend are
+  untouched, so a modulated mix behaves sample-by-sample like a static
+  mix change. The EF envelope runs continuously as before (warm if
+  `ef_mix` is raised later), and in the live path `lfo_mix`/`ef_mix`
+  blend like `lfo`/`ef`/drive. Measured (band 0 `tube_juicy`, drive
+  12 dB, 1 kHz at −12 dBFS, 25 ms windows over 1 s, sine 2 Hz): at
+  base mix 0 with `lfo_mix` +1 the window THD runs 15.17, 18.59, 20.42,
+  21.02 (= phase ¼, mix 1; static mix 1 reference 21.06 %), 20.48,
+  18.70, 15.34, 9.65, 1.57, then 0.00 % for windows 9–17 (the clamped
+  negative half-cycle is pure dry; static mix 0 measures 0.000 %) —
+  the DFT of the window sequence is dominated by bin 2 (2 Hz, 227.8
+  vs 75.6 bin 4, 21.8 bin 6, ~0 bin 1/3). At base mix 0.5 with
+  `lfo_mix` +1 the mix sweeps the full 0..1: THD plateaus at 21.06 %
+  while clamped at mix 1 (windows 1–6), falls through 18.76, 13.81,
+  6.59 % to 0.00 % at mix 0 (window 13, phase ¾), and climbs back —
+  modulating both ways, dominant DFT bin again 2 Hz. `lfo_mix` −1 at
+  base 0 swaps them (window 13 peaks at 21.02 %, window 3 is dry).
+  EF → mix steady state (base mix 0, `ef_mix` +1, drive 12 dB, THD in
+  the last 25 ms of 1 s) matches a static preset at mix = `ef_value`
+  exactly at the printed precision: −6 dBFS settles at env 0.452,
+  `ef_value`/mix_eff 0.885, THD 26.04 % vs static mix 0.885 26.04 %;
+  −24 dBFS at env 0.057, mix_eff 0.585, THD 6.99 % vs static 6.99 % —
+  louder is wetter. Negative `ef_mix` −1 at base mix 1 inverts it:
+  −6 dBFS drops to mix_eff 0.115 (THD 3.64 % vs static 3.64 %) while
+  −24 dBFS keeps mix_eff 0.415 (5.77 % vs 5.77 %), so the loud tone
+  gets *less* wet signal. Step response (silence → −6 dBFS burst,
+  attack 40 ms): the envelope reaches 63 % of settled at 54.1 ms (the
+  same follower as the EF→drive bullet), the window-end mix_eff
+  climbs 0.701 (+0 ms window) → 0.773 (+20) → 0.806 (+40) → 0.826
+  (+60) → 0.846 (+100) → 0.861 (+180), and the 20 ms window THD
+  climbs 16.29 % → 21.98 → 23.41 → 24.14 → 24.86 → 25.34 %; release
+  (loud → −24 dBFS probe, release 150 ms) falls to 37 % at 134.9 ms
+  settled-normalised (env 0.452 → 0.057, mix_eff 0.885 → 0.585), with
+  window THD decaying 10.71 % (+0 ms) → 8.42 (+20) → 8.01 (+120) →
+  7.66 (+220) → 7.01 % settled. Both sources summed clamp observably
+  (square LFO plateaus, −12 dBFS, env settled at `ef_value` 0.785):
+  base mix 0.8 with `lfo_mix` 1 + `ef_mix` 1 has a raw sum of 2.58 on
+  the + plateau, clamped to mix 1 — window THD 21.06 % vs static mix 1
+  21.06 % (peak 0.58, no overshoot) — and 0.585 on the − plateau
+  (15.25 % vs static 0.585); base 0 with both amounts −1 stays clamped
+  at dry on the + plateau (raw −1.78, THD 0.000 %) and lands on mix
+  0.215 on the − plateau (7.11 % vs static). All four amounts together
+  (+1 each, base mix 0.5) stay finite and bounded (peak 0.52) with the
+  window THD oscillating 7.68..38.46 %. Chunk invariance with all four
+  amounts on: 64-frame and 37-frame chunks vs one call, max diff
+  exactly 0; the matrix also runs finite on every slope in lr and ms
+  and in linear-phase mode (4-band peak 1.87). The smoothing check's
+  live cases step 0.0390 instantly vs 0.0093 blended for `ef_mix`
+  0 → 1 (ratio 0.24) and 0.1052 vs 0.0117 for `lfo_mix` 1 → 0 (0.11),
+  both settling to the same level. With every amount at 0 (or an old
+  preset without the keys) the path is bit-identical to the build before
+  this feature existed (warm/full raw renders keep their sha256).
 - **Mix** uses a fractional delay on the dry band matched to the oversampler's
   exact latency (47 / 54.5 / 58.25 samples at 2× / 4× / 8×), so dry+wet does
   not comb and the level is identical across oversampling factors.
@@ -264,8 +351,8 @@ split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses;
   crossover and per-band states are dropped so no stale L/R history
   rings into the M/S tree) and settles onto the new mode's render.
 
-Not yet (next stages): modulation beyond the LFO + envelope follower
-(envelope generators/matrix). Status: ~21 % of one core for 6 bands at 8× realtime on
+Not yet (next stages): an envelope generator (EG) source for the
+modulation matrix (the LFO/EF × drive/mix matrix above is in). Status: ~21 % of one core for 6 bands at 8× realtime on
 this machine (halfband filtering dominates); dynamics on all 6 bands at 8×
 measured 20.8 → 21.8 % — the `log10f`/`powf` in the detector is small next to
 the halfband work.
@@ -396,19 +483,18 @@ output = 0.0
 cross = 150 600 2500
 band = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0
        style      drive mix bass mid treble pres level
-       [feedback fb_freq dyn dyn_thresh dyn_att dyn_rel lfo ef]  # optional tail
+       [feedback fb_freq dyn dyn_thresh dyn_att dyn_rel lfo ef lfo_mix ef_mix]  # optional tail
 ```
 
-The eight optional tail fields default to `0 1200 0 -24 5 120 0 0` when omitted, so
-older 8-field, 14-field and 15-field lines keep loading with feedback, dynamics,
-the LFO amount and the envelope follower off. `hs_preset_print` always writes
-all 16 fields. The
+The ten optional tail fields default to `0 1200 0 -24 5 120 0 0 0 0` when omitted, so
+older 8-field, 14-field, 15-field and 16-field lines keep loading with feedback, dynamics,
+the LFO/EF drive amounts and the LFO/EF mix amounts off. `hs_preset_print` always writes
+all 18 fields. The
 `lfo_rate`/`lfo_shape` lines are optional too: files without them (or with
 an unknown shape) load as 1.0 Hz sine, out-of-range rates clamp to
 0.05–20 Hz, `hs_preset_print` always writes both lines, and the shared-file
-schema is HSU8 (schema 7; HSU7 files migrate with the ef fields at their
-defaults — amounts 0, attack 10 ms, release 150 ms — their `linear_phase`
-and LFO fields preserved). The `ef_attack_ms`/`ef_release_ms` lines are
+schema is HSU9 (schema 8; HSU8 files migrate with `lfo_mix`/`ef_mix` at 0 —
+their `linear_phase`, LFO and ef fields preserved). The `ef_attack_ms`/`ef_release_ms` lines are
 optional likewise: files without them load as 10/150 ms, out-of-range times
 clamp to 0.5–100 ms / 1–2000 ms, and `hs_preset_print` always writes both
 lines. The `slope` line is optional
@@ -419,7 +505,8 @@ value) load as `lr`, and `hs_preset_print` always writes it. The
 other than `on`) load as `off`, and `hs_preset_print` always writes it.
 
 CLI overrides apply to band 0: `--style --drive --mix --tone b,m,t,p --level
---feedback --fb-freq --dynamics --dyn-thresh --dyn-att --dyn-rel --lfo --ef`,
+--feedback --fb-freq --dynamics --dyn-thresh --dyn-att --dyn-rel --lfo --ef
+--lfo-mix --ef-mix`,
 plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48
 --stereo lr|ms --linear-phase on|off --lfo-rate HZ --lfo-shape sine|tri|saw|square
 --ef-attack MS --ef-release MS --solo N --output dB`.
@@ -552,17 +639,51 @@ plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48
   (all harness numbers above unchanged, warm/full raw renders keep their
   sha256, and an LFO-only render against the previous build matches
   byte-for-byte)
+- modulation matrix → mix (band 0 `tube_juicy`, drive 12 dB, 1 kHz, see
+  **Modulation matrix**): LFO → mix at base 0 (`lfo_mix` +1, sine 2 Hz,
+  −12 dBFS) window THD sequence 15.17, 18.59, 20.42, 21.02, 20.48, 18.70,
+  15.34, 9.65, 1.57, then 0.00 % for windows 9–17 (clamped dry half-cycle;
+  static mix 1 = 21.06 %, static mix 0 = 0.000 %), DFT dominated by bin 2
+  (2 Hz, 227.8 vs 75.6 bin 4, ~0 bin 1/3); at base 0.5 the full 0..1 swing
+  plateaus at 21.06 % clamped at mix 1 and returns to 0.00 % at mix 0;
+  `lfo_mix` −1 swaps peak (window 13) and dry (window 3). EF → mix steady
+  state (base 0, `ef_mix` +1) matches static mix = `ef_value` exactly at
+  printed precision (−6 dBFS: mix_eff 0.885, THD 26.04 % vs static 26.04 %;
+  −24: 0.585, 6.99 % vs 6.99 %); negative `ef_mix` at base 1 lowers the mix
+  when loud (−6: mix_eff 0.115, THD 3.64 %; −24: 0.415, 5.77 %). Burst
+  (attack 40 ms): envelope 63 % of settled at 54.1 ms, window-end mix_eff
+  0.701 → 0.773 → 0.806 → 0.846 → 0.861 with THD 16.29 → 21.98 → 23.41 →
+  24.86 → 25.34 %; release 150 ms falls to 37 % at 134.9 ms
+  settled-normalised, THD 10.71 % → 7.01 % settled. Sum clamp (square
+  plateaus): base 0.8 `lfo_mix`/`ef_mix` +1 clamps raw 2.58 to mix 1
+  (21.06 % vs static mix 1, peak 0.58) and lands on 0.585 on the other
+  plateau; base 0 with both −1 stays at dry on the + plateau (0.000 %).
+  All four amounts together stay finite (peak 0.52, window THD
+  7.68..38.46 %). Chunk invariance with all four on: 64- and 37-frame
+  chunks vs one call both exactly 0. The matrix runs finite (peak 1.87)
+  on every slope × lr/ms × linear-phase/min-phase (4-band). Explicit
+  `lfo_mix`/`ef_mix` 0 with any rate/shape/ef times is bit-identical to
+  the defaults. The smoothing check's live `ef_mix` 0 → 1 case steps
+  0.0390 instantly vs 0.0093 smoothed (ratio 0.24) and its `lfo_mix`
+  1 → 0 case 0.1052 vs 0.0117 (0.11), both settling to the same level.
+  CLI `--lfo-mix`/`--ef-mix` appear in `--print-config` as the 17th/18th
+  band fields (negative values ok, out-of-range clamps to ±1). The default
+  (all amounts 0 / old presets) path is bit-identical to the pre-matrix
+  build (all harness numbers above unchanged, warm/full raw renders keep
+  their sha256)
 - preset round-trip incl. all 6 feedback/dynamics fields, the per-band
-  `lfo` 15th field, the per-band `ef` 16th field, `lfo_rate`/`lfo_shape`
+  `lfo` 15th field, the per-band `ef` 16th field, the per-band
+  `lfo_mix` 17th field and `ef_mix` 18th field (incl. negative values),
+  `lfo_rate`/`lfo_shape`
   header keys (2.5 Hz saw), `ef_attack_ms`/`ef_release_ms` header keys
   (25/300 ms), `slope`
   (48 dB/oct), `stereo` (ms) and `linear_phase` (on; explicit off and
   unknown values parse as off, invalid values clamp to off), print writing
-  16 band fields, and old 8-field / 14-field / 15-field band lines /
+  18 band fields, and old 8-field / 14-field / 15-field / 16-field band lines /
   slope-less / stereo-less / linear_phase-less / lfo-less / ef-less files
   parse with feedback,
-  dynamics, lfo and ef off, slope 24, stereo lr, linear_phase off, 1.0 Hz
-  sine and 10/150 ms ef times (invalid slope/stereo/lfo/ef values clamp likewise)
+  dynamics, lfo, ef, lfo_mix and ef_mix off, slope 24, stereo lr, linear_phase off, 1.0 Hz
+  sine and 10/150 ms ef times (invalid slope/stereo/lfo/ef/lfo_mix/ef_mix values clamp likewise)
 
 CLI checks cover preset parsing, `--raw`, and an ffmpeg wav→wav round-trip.
 

@@ -10,9 +10,10 @@
 #include <string.h>
 #include <unistd.h>
 
-#define HS_SHARED_MAGIC_LEGACY 0x48535537u /* "HSU7" */
+#define HS_SHARED_MAGIC_LEGACY 0x48535538u /* "HSU8" */
 
-/* HsBandParam / HsPreset as of HSU7 (schema 6, before the ef fields). */
+/* HsBandParam / HsPreset as of HSU8 (schema 7, before the lfo_mix/ef_mix
+ * fields; the ef fields are present). */
 typedef struct {
     int style;
     float drive_db;
@@ -29,6 +30,7 @@ typedef struct {
     float dyn_attack_ms;
     float dyn_release_ms;
     float lfo;
+    float ef;
 } LegacyHsBandParam;
 
 typedef struct {
@@ -40,6 +42,8 @@ typedef struct {
     int linear_phase;
     float lfo_rate;
     int lfo_shape;
+    float ef_attack_ms;
+    float ef_release_ms;
     float output_db;
     int solo;
     LegacyHsBandParam band[HS_MAX_BANDS];
@@ -81,8 +85,8 @@ static void hs_migrate_legacy(HsShared *sh, const LegacyHsShared *old)
     sh->schema = HS_SCHEMA;
     sh->fs = src.fs;
     sh->seq = src.seq;
-    /* defaults supply the ef fields (amounts 0, attack 10 ms, release
-     * 150 ms); linear_phase and the LFO fields migrate as-is */
+    /* defaults supply the mix-modulation fields (lfo_mix/ef_mix amounts 0);
+     * linear_phase, the LFO fields and the ef fields migrate as-is */
     hs_preset_default(&sh->preset);
     sh->preset.bands = src.preset.bands;
     memcpy(sh->preset.cross_hz, src.preset.cross_hz, sizeof(sh->preset.cross_hz));
@@ -92,6 +96,8 @@ static void hs_migrate_legacy(HsShared *sh, const LegacyHsShared *old)
     sh->preset.linear_phase = src.preset.linear_phase;
     sh->preset.lfo_rate = src.preset.lfo_rate;
     sh->preset.lfo_shape = src.preset.lfo_shape;
+    sh->preset.ef_attack_ms = src.preset.ef_attack_ms;
+    sh->preset.ef_release_ms = src.preset.ef_release_ms;
     sh->preset.output_db = src.preset.output_db;
     sh->preset.solo = src.preset.solo;
     for (int b = 0; b < HS_MAX_BANDS; ++b) {
@@ -112,6 +118,8 @@ static void hs_migrate_legacy(HsShared *sh, const LegacyHsShared *old)
         bp->dyn_attack_ms = lb->dyn_attack_ms;
         bp->dyn_release_ms = lb->dyn_release_ms;
         bp->lfo = lb->lfo;
+        bp->ef = lb->ef;
+        /* lfo_mix/ef_mix stay at the defaults (0 = off) */
     }
     sh->pseq = src.pseq;
     sh->running = src.running;

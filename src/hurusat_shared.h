@@ -17,8 +17,8 @@
 
 #define HS_BINS        GLUE_BINS
 #define HS_FFT_N       GLUE_FFT_N
-#define HS_SHARED_MAGIC 0x48535538u /* "HSU8" (schema bumped: HsPreset ef fields) */
-#define HS_SCHEMA       7u
+#define HS_SHARED_MAGIC 0x48535539u /* "HSU9" (schema bumped: HsPreset lfo_mix/ef_mix fields) */
+#define HS_SCHEMA       8u
 #define HS_SHARED_SIZE  (1u * 1024u * 1024u)
 
 typedef struct {

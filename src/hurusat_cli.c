@@ -21,6 +21,7 @@
  *   --dyn-thresh DB  --dyn-att MS  --dyn-rel MS
  *   --lfo -1..1  --lfo-rate HZ  --lfo-shape sine|tri|saw|square
  *   --ef -1..1  --ef-attack MS  --ef-release MS
+ *   --lfo-mix -1..1  --ef-mix -1..1 (LFO/EF -> band 0 mix amounts)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +53,8 @@ static void usage(FILE *out)
         "  --ef AMOUNT        band 0 envelope-follower drive amount (-1..1, 0 = off)\n"
         "  --ef-attack MS     envelope follower attack (0.5..100, default 10)\n"
         "  --ef-release MS    envelope follower release (1..2000, default 150)\n"
+        "  --lfo-mix AMOUNT   band 0 LFO mix amount (-1..1, 0 = off)\n"
+        "  --ef-mix AMOUNT    band 0 envelope-follower mix amount (-1..1, 0 = off)\n"
         "  --output DB        output gain (dB)\n"
         "  --cross f1,f2,..   crossover frequencies between bands\n"
         "  --oversample N     1, 2, 4 or 8\n"
@@ -314,6 +317,10 @@ int main(int argc, char *argv[])
             p.ef_attack_ms = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--ef-release") && i + 1 < argc) {
             p.ef_release_ms = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--lfo-mix") && i + 1 < argc) {
+            p.band[0].lfo_mix = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--ef-mix") && i + 1 < argc) {
+            p.band[0].ef_mix = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--output") && i + 1 < argc) {
             p.output_db = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--solo") && i + 1 < argc) {

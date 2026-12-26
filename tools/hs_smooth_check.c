@@ -45,6 +45,8 @@ static void base_preset(HsPreset *p, HsStyle style)
         bp->dyn_release_ms = 120.0f;
         bp->lfo = 0.0f;
         bp->ef = 0.0f;
+        bp->lfo_mix = 0.0f;
+        bp->ef_mix = 0.0f;
     }
 }
 
@@ -245,6 +247,42 @@ int main(void)
     e0.band[0].ef = 0.0f;
     e1.band[0].ef = 1.0f;
     fails += !check_case("band 0 ef 0 -> 1.0", &e0, &e1, 1, 0.5);
+
+    /* 8. live EF -> mix engagement: the envelope has been tracking the
+     * 100 Hz band-0 tone all along (ef_value ~0.67 settled, as in case 7),
+     * so at base mix 0 raising ef_mix 0 -> 1 jumps the effective mix to
+     * ~0.67 instantly, while the rt path blends the amount over ~10 ms
+     * (the EF mix term rides the same boundary cache as EF drive).
+     * Both settle to the same render. */
+    HsPreset em0, em1;
+    base_preset(&em0, HS_TUBE_JUICY);
+    em1 = em0;
+    em0.band[0].drive_db = 12.0f;
+    em1.band[0].drive_db = 12.0f;
+    em0.band[0].mix = 0.0f;
+    em1.band[0].mix = 0.0f;
+    em0.band[0].ef_mix = 0.0f;
+    em1.band[0].ef_mix = 1.0f;
+    fails += !check_case("band 0 ef_mix 0 -> 1.0", &em0, &em1, 1, 0.5);
+
+    /* 9. live LFO -> mix removal: at the step (16384 samples in, 1 Hz
+     * sine at phase 0.341 -> lfo_value +0.84) the effective mix sits at
+     * clamp(0 + 0.84) = 0.84, so dropping lfo_mix to 0 jumps it straight
+     * back to the base 0 instantly (amount 0 makes the instant path's
+     * phase reset irrelevant), while the blended path slews the amount
+     * to 0 over ~10 ms with the phase running on. Both settle static. */
+    HsPreset lm0, lm1;
+    base_preset(&lm0, HS_TUBE_JUICY);
+    lm1 = lm0;
+    lm0.band[0].drive_db = 12.0f;
+    lm1.band[0].drive_db = 12.0f;
+    lm0.band[0].mix = 0.0f;
+    lm1.band[0].mix = 0.0f;
+    lm0.lfo_rate = 1.0f;
+    lm1.lfo_rate = 1.0f;
+    lm0.band[0].lfo_mix = 1.0f;
+    lm1.band[0].lfo_mix = 0.0f;
+    fails += !check_case("band 0 lfo_mix 1.0 -> 0", &lm0, &lm1, 1, 0.5);
 
     printf("\n%s (%d failure%s)\n", fails ? "HS SMOOTH CHECK FAILED" : "all hurusat smoothing checks passed",
            fails, fails == 1 ? "" : "s");

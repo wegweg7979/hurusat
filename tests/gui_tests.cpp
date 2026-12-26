@@ -135,6 +135,21 @@ void GuiTests::clamping()
     QCOMPARE(sat.selectedBand().value("ef").toDouble(), -1.0);
     sat.setBandValue(0, "ef", 0.3);
     QVERIFY(qAbs(sat.selectedBand().value("ef").toDouble() - 0.3) < 1e-6);
+    // lfo_mix / ef_mix keys and their clamps (model only; no GUI control)
+    sat.setBandValue(0, "lfo_mix", 5.0);
+    QCOMPARE(sat.rawPreset().band[0].lfo_mix, 1.0f);
+    sat.setBandValue(0, "lfo_mix", -5.0);
+    QCOMPARE(sat.rawPreset().band[0].lfo_mix, -1.0f);
+    QCOMPARE(sat.selectedBand().value("lfo_mix").toDouble(), -1.0);
+    sat.setBandValue(0, "lfo_mix", 0.4);
+    QVERIFY(qAbs(sat.selectedBand().value("lfo_mix").toDouble() - 0.4) < 1e-6);
+    sat.setBandValue(0, "ef_mix", 5.0);
+    QCOMPARE(sat.rawPreset().band[0].ef_mix, 1.0f);
+    sat.setBandValue(0, "ef_mix", -5.0);
+    QCOMPARE(sat.rawPreset().band[0].ef_mix, -1.0f);
+    QCOMPARE(sat.selectedBand().value("ef_mix").toDouble(), -1.0);
+    sat.setBandValue(0, "ef_mix", 0.3);
+    QVERIFY(qAbs(sat.selectedBand().value("ef_mix").toDouble() - 0.3) < 1e-6);
     QCOMPARE(sat.selectedBand().value("dyn").toDouble(), -1.0);
     sat.setBandValue(0, "dyn", 0.4);
     sat.setBandValue(0, "feedback", 0.5);
@@ -242,6 +257,10 @@ void GuiTests::presetRoundTrip()
     p.ef_release_ms = 444.0f;
     p.band[0].ef = -0.5f;
     p.band[1].ef = 0.25f;
+    p.band[0].lfo_mix = 0.65f;
+    p.band[1].lfo_mix = -0.45f;
+    p.band[0].ef_mix = -0.35f;
+    p.band[1].ef_mix = 0.55f;
     p.output_db = -2.0f;
     sat.setRawPreset(p);
     sat.savePreset("t1");
@@ -262,6 +281,10 @@ void GuiTests::presetRoundTrip()
     QVERIFY(qAbs(sat.rawPreset().ef_release_ms - 444.0f) < 0.01f);
     QVERIFY(qAbs(sat.rawPreset().band[0].ef + 0.5f) < 0.005f);
     QVERIFY(qAbs(sat.rawPreset().band[1].ef - 0.25f) < 0.005f);
+    QVERIFY(qAbs(sat.rawPreset().band[0].lfo_mix - 0.65f) < 0.005f);
+    QVERIFY(qAbs(sat.rawPreset().band[1].lfo_mix + 0.45f) < 0.005f);
+    QVERIFY(qAbs(sat.rawPreset().band[0].ef_mix + 0.35f) < 0.005f);
+    QVERIFY(qAbs(sat.rawPreset().band[1].ef_mix - 0.55f) < 0.005f);
     QCOMPARE(sat.rawPreset().band[1].style, (int)HS_AMP_US);
     QVERIFY(qAbs(sat.rawPreset().band[1].drive_db - 22.0f) < 0.05f);
     QVERIFY(qAbs(sat.rawPreset().band[1].bass_db + 4.5f) < 0.05f);
@@ -284,6 +307,8 @@ void GuiTests::sharedRoundTrip()
     p.ef_attack_ms = 7.5f;
     p.ef_release_ms = 250.0f;
     p.band[2].ef = 0.6f;
+    p.band[2].lfo_mix = -0.7f;
+    p.band[2].ef_mix = 0.45f;
     sat.setRawPreset(p);
     sat.setBandValue(0, "drive", 13.0);
     HsShared *sh = sat.shared();
@@ -303,6 +328,8 @@ void GuiTests::sharedRoundTrip()
     QVERIFY(qAbs(got.ef_attack_ms - 7.5f) < 0.001f);
     QVERIFY(qAbs(got.ef_release_ms - 250.0f) < 0.001f);
     QVERIFY(qAbs(got.band[2].ef - 0.6f) < 0.001f);
+    QVERIFY(qAbs(got.band[2].lfo_mix + 0.7f) < 0.001f);
+    QVERIFY(qAbs(got.band[2].ef_mix - 0.45f) < 0.001f);
     QVERIFY(qAbs(got.band[0].drive_db - 13.0f) < 0.01f);
     QVERIFY(qAbs(got.cross_hz[0] - 300.0f) < 1.0f);
 }
