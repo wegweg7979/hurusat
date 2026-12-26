@@ -25,7 +25,8 @@ Signal path per channel, frame-major (in mid/side stereo mode the channel
 pair is M/S instead of L/R, see **Stereo mode** below):
 
 ```
-split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses)
+split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses;
+      or the zero-phase FIR tree when linear_phase = on, see Crossover)
   -> per band: (+ feedback) -> drive gain (global LFO-modulated, see
      Modulation) -> oversampled waveshaper (halfband 95/31-tap)
      -> DC blocker (20 Hz) -> tone stack (bass/mid/treble/presence biquads)
@@ -51,7 +52,60 @@ split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses)
   is −6.02 dB at fc at every slope, and the measured stopband rolloff
   (solo band 0, fc = 250 Hz) is 10.7 / 23.6 / 48.2 dB/oct over 2fc–4fc and
   11.7 / 24.2 / 47.5 dB/oct over 4fc–8fc for 12 / 24 / 48 dB/oct.
-  Linear phase is not implemented yet.
+- **Linear-phase mode** (`linear_phase = on|off`, CLI `--linear-phase on|off`,
+  default `off` = the minimum-phase tree above, bit-identical): the crossover
+  tree is replaced by a zero-phase complementary FIR tree at the same
+  crossover frequencies and the same selected slope. Per split at fc with
+  n = slope/12, the low-pass is a symmetric FIR (odd length N, centre delay
+  D = (N−1)/2) whose magnitude targets
+  `|LP_n(f)| = 1 / (1 + (f/fc)^(2n))` — so −6.02 dB at fc and 12n dB/oct in
+  the stopband — designed by frequency sampling that target on a 4096-point
+  grid, inverse-FFTing, truncating and Kaiser-windowing (β = 5 at 12/24 dB/oct,
+  8 at 48 dB/oct), then scaling to unity DC gain. Lengths follow
+  `N = clamp(odd(ceil(C·fs/fc)), 127, 2047)` with C = 10 / 8 / 14 for
+  12 / 24 / 48 dB/oct (e.g. at 48 kHz, slope 24: fc 150→2047, 600→641,
+  2500→155, 7000/12000→127 taps). The high-pass is never convolved
+  separately: `HP = (input delayed by D) − LP` with the stored taps, i.e.
+  HP taps are the unit impulse at the centre tap minus the LP taps, so
+  LP + HP is **exactly** a D-sample pure delay by construction and the band
+  sum stays flat by telescoping at every band count and slope. Each split
+  delays both branches by its D; band k's raw stream (delay cum_k =
+  Σ_{s≤k} D_s; last band Σ_s D_s) then waits extra_k = T − cum_k samples
+  in an alignment delay line, so all bands line up at the deepest-path
+  delay **T = Σ_{s=0}^{nb−2} D_s** — the mode's added output latency,
+  exposed as `hs_crossover_latency()` (0 in min-phase mode; a wet band adds
+  its oversampler latency on top, with the existing fractional dry-delay
+  alignment unchanged). Measured T at 48 kHz: 4 bands at 150/600/2500 Hz →
+  1519 / 1420 / 1717 samples (31.65 / 29.58 / 35.77 ms) at 12 / 24 / 48 dB/oct;
+  6 bands at 150/600/2500/7000/12000 Hz → 1645 / 1546 / 1843 samples
+  (34.27 / 32.21 / 38.40 ms). The LADSPA plugin has no latency port, so
+  those delays come on top of the PipeWire graph quantum in the chain
+  (the host check verifies the plugin path: an impulse through a live
+  shared-file lin-phase edit emerges at exactly 100 + T). Measured
+  (Verification): clean 4- and 6-band sums flat to 0.000 dB (20 Hz–18 kHz);
+  LP −5.83…−5.96 dB at fc = 150/250/600/2500 Hz at every slope; rolloffs
+  within ±3 dB/oct of nominal at 2fc–4fc and 4fc–8fc over that fc range
+  (48 dB/oct worst cases 49.3/50.8 dB/oct at fc 150 and 48.4/46.4 at 2500);
+  solo-LP impulse exactly symmetric about the centre tap; band-sum group
+  delay constant at T (variation 0.00 samples) vs 131 / 219 / 481 samples
+  of variation for the min-phase tree at 12 / 24 / 48 dB/oct; LP magnitude
+  within 0.51 / 0.17 / 0.88 dB of the min-phase LP where the latter is
+  ≥ −50 dB (fc 250). CPU: 10 s of stereo at 48 kHz through a clean 6-band
+  48 dB/oct lin-phase preset (oversample 1×, isolating the crossover cost)
+  took 0.73 s here — realtime ×13.7 — with the design done at apply time
+  into preallocated buffers and no allocation in `hs_process`. Use it for
+  offline/mastering work and anywhere the bands must sum phase-coherently
+  with other linear-phase processing; ~30–38 ms of latency (more at lower
+  crossover frequencies) makes it the wrong choice for live monitoring.
+  Accuracy is specified for fc ≥ 150 Hz at 48 kHz: below that the 2047-tap
+  cap is reached and the @fc point/rolloff drift (e.g. 48 dB/oct at
+  120 Hz measures ~41 dB/oct over 4fc–8fc). Toggling the mode (or moving a
+  crossover while it is on) through `hs_apply_rt` is a topology change:
+  the FIR histories and alignment queues are dropped and the new tree
+  refills — the first T samples after the switch are the zero-padded
+  startup transient, then the render is the new tree's. There is no window
+  control (the face is fixed hardware); the setting rides the preset file,
+  the CLI and the shared state like `slope`.
 - **Styles** (12): `clean` (identity), `tube_clean`, `tube_juicy`, `tape_warm`,
   `tape_extreme`, `amp_us`, `amp_uk`, `trans_subtle`, `trans_warm`,
   `foldback`, `rectify`, `destroy` (bit crush + sample-rate reduction). Clean-room
@@ -144,7 +198,7 @@ split (Linkwitz-Riley tree, phase-aligned with split-sum allpasses)
   crossover and per-band states are dropped so no stale L/R history
   rings into the M/S tree) and settles onto the new mode's render.
 
-Not yet (next stages): linear-phase options, the rest of modulation
+Not yet (next stages): modulation beyond the LFO
 (envelopes/expression follower/matrix). Status: ~21 % of one core for 6 bands at 8× realtime on
 this machine (halfband filtering dominates); dynamics on all 6 bands at 8×
 measured 20.8 → 21.8 % — the `log10f`/`powf` in the detector is small next to
@@ -184,7 +238,13 @@ happened — `pw-top`'s QUANT column, or `keep quantum:<n>` in the daemon's
 own debug log (`PIPEWIRE_DEBUG=4`), with audio flowing. A private-host A/B
 logged `new quantum:1024->256` while the request was in place and no
 quantum change at all with `HURUSAT_LATENCY=0`, but that graph is not the
-live one, so the live quantum stays unmeasured here.
+live one, so the live quantum stays unmeasured here. That quantum is on
+top of the plugin's own latency: with `linear_phase = on` the crossover
+adds `hs_crossover_latency()` frames (e.g. 1420 samples / 29.6 ms for the
+4-band 150/600/2500 Hz 24 dB/oct preset at 48 kHz, plus the oversampler
+latency on wet bands) — the plugin exposes no latency port, so hosts
+cannot compensate automatically and the emitted `node.latency` request
+does not cover it.
 `sources|sinks` list selectable devices; `input NAME` taps that source (mic
 or sink monitor) through the saturator to the output sink instead of
 presenting `hurusat.sink` (`input system` restores it; the default sink is
@@ -261,6 +321,7 @@ hurusat-gui --source song.wav --play
 oversample = 4
 slope = 24
 stereo = lr
+linear_phase = off
 lfo_rate = 1.0
 lfo_shape = sine
 output = 0.0
@@ -276,16 +337,18 @@ the LFO amount off. `hs_preset_print` always writes all 15 fields. The
 `lfo_rate`/`lfo_shape` lines are optional too: files without them (or with
 an unknown shape) load as 1.0 Hz sine, out-of-range rates clamp to
 0.05–20 Hz, `hs_preset_print` always writes both lines, and the shared-file
-schema is HSU6 (schema 5; HSU5 files migrate with rate 1.0, sine and
-per-band lfo 0). The `slope` line is optional
+schema is HSU7 (schema 6; HSU6 files migrate with `linear_phase` off, their
+LFO fields preserved). The `slope` line is optional
 too: preset files without it load as 24 dB/oct, and invalid slopes clamp to 24.
 The `stereo` line is optional likewise: files without it (or with an unknown
-value) load as `lr`, and `hs_preset_print` always writes it.
+value) load as `lr`, and `hs_preset_print` always writes it. The
+`linear_phase` line is optional too: files without it (or with any value
+other than `on`) load as `off`, and `hs_preset_print` always writes it.
 
 CLI overrides apply to band 0: `--style --drive --mix --tone b,m,t,p --level
 --feedback --fb-freq --dynamics --dyn-thresh --dyn-att --dyn-rel --lfo`,
 plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48
---stereo lr|ms --lfo-rate HZ --lfo-shape sine|tri|saw|square
+--stereo lr|ms --linear-phase on|off --lfo-rate HZ --lfo-shape sine|tri|saw|square
 --solo N --output dB`.
 
 ## Verification (`bin/sat-check`)
@@ -301,6 +364,35 @@ plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48
   dB/oct (2fc–4fc) and 11.7/24.2/47.5 dB/oct (4fc–8fc); 48 dB/oct with
   6 bands at 36 dB drive stays finite (peak 1.73 in the harness), and a live
   `hs_apply_rt` slope switch (24→48→12) settles to unity gain with no NaNs
+- linear-phase mode (`linear_phase = on`): 4-band (150/600/2500 Hz) and
+  6-band (150/600/2500/7000/12000 Hz) clean sums flat to 0.000 dB max
+  deviation (20 Hz–18 kHz, bound 0.05 dB) at 12/24/48 dB/oct — the
+  complementary FIR pair makes the sum a pure delay by construction;
+  solo-LP (fc 150/250/600/2500 Hz) measures −5.87…−5.96 / −5.92…−5.96 /
+  −5.83…−5.96 dB at fc (12/24/48 dB/oct, bound −6.0 ± 0.3 dB) with rolloff
+  10.6–10.7 and 11.7 dB/oct (12 dB/oct), 23.7 and 24.1 (24), 48.4–49.3 and
+  46.4–50.8 (48) over 2fc–4fc / 4fc–8fc — within ±3 dB/oct of nominal at
+  every fc; the solo-LP impulse response at fc 250 is symmetric about its
+  centre tap (max asymmetry 0 at the printed precision); the clean band
+  sum's impulse is a single impulse at T (residual 0 at 1e-3 amp) and its
+  group delay (impulse-DFT, 201 log-spaced points 20 Hz–18 kHz) is
+  constant at T to 0.00 samples of variation, vs 131.31 / 218.99 / 481.29
+  samples for the min-phase tree at 12/24/48 dB/oct; vs min-phase the LP
+  magnitude (fc 250, where the min-phase magnitude is ≥ −50 dB) differs by
+  at most 0.51 / 0.17 / 0.88 dB (12/24/48); added latencies T at 48 kHz are
+  1519/1420/1717 samples (31.65/29.58/35.77 ms, 4-band) and 1645/1546/1843
+  (34.27/32.21/38.40 ms, 6-band) at 12/24/48 dB/oct, reported by
+  `hs_crossover_latency()`; CPU (clean 6-band 48 dB/oct, oversample 1×):
+  10 s of stereo in 0.73 s (realtime ×13.7, bound ×10); a live `hs_apply_rt`
+  toggle off→on drops the FIR histories (impulse right after the switch
+  peaks at exactly 100+T with ~0 residual), toggling back settles to
+  −0.002 dB at 1 kHz with latency 0, and a crossover change in lin mode
+  redesigns/resets the same way (peak at the new 100+T), all finite;
+  clean `stereo = ms` equals lr to 8.9e-08, a saturating ms+LFO lin preset
+  stays finite (peak 0.59), and chunk invariance holds exactly (37-frame
+  chunks vs one call, max diff 0). The default `linear_phase = off` path
+  is bit-identical to the pre-lin-phase build (all harness numbers above
+  unchanged, warm/full raw renders keep their sha256)
 - mid/side stereo (`stereo = ms`): clean 4-band ms output equals lr to
   2.2e-06 max (12/24/48 dB/oct; bound 1e-4 — the chain is linear, so M/S
   commutes); the decomposition test (L = A+B, R = A−B with A at 1 kHz and
@@ -364,10 +456,12 @@ plus `--bands N --cross f1,f2,.. --oversample N --slope 12|24|48
   sha256)
 - preset round-trip incl. all 6 feedback/dynamics fields, the per-band
   `lfo` 15th field, `lfo_rate`/`lfo_shape` header keys (2.5 Hz saw), `slope`
-  (48 dB/oct) and `stereo` (ms), print writing 15 band fields, and old
-  8-field / 14-field band lines / slope-less / stereo-less / lfo-less files
-  parse with feedback, dynamics and lfo off, slope 24, stereo lr and
-  1.0 Hz sine (invalid slope/stereo/lfo values clamp likewise)
+  (48 dB/oct), `stereo` (ms) and `linear_phase` (on; explicit off and
+  unknown values parse as off, invalid values clamp to off), print writing
+  15 band fields, and old 8-field / 14-field band lines / slope-less /
+  stereo-less / linear_phase-less / lfo-less files parse with feedback,
+  dynamics and lfo off, slope 24, stereo lr, linear_phase off and 1.0 Hz
+  sine (invalid slope/stereo/lfo values clamp likewise)
 
 CLI checks cover preset parsing, `--raw`, and an ffmpeg wav→wav round-trip.
 
@@ -377,8 +471,11 @@ Plugin/chain checks in the same script:
   in order, output bit-identical to the standalone CLI on the same preset
   (0 differing samples), a live preset edit through the shared file steps the
   output by exactly −9.000 dB on the next block, bypass is sample-transparent,
-  the shared meter publishes running/frames/levels/96 spectrum bins, and
-  deactivate clears the running flag (15 checks)
+  the shared meter publishes running/frames/levels/96 spectrum bins, a live
+  `linear_phase = on` edit through the shared file delays an impulse by
+  exactly the crossover latency (peak at 100 + 1420 samples for the
+  150/600/2500 Hz 24 dB/oct clean preset, residual 0), and deactivate clears
+  the running flag (19 checks)
 - `bin/sat-check` also pins the emitted shapes: a `.monitor` input becomes
   `stream.capture.sink = true` + `target.object = <sink>` (never the
   Pulse-layer `<sink>.monitor` name), a mic keeps its plain target, and the

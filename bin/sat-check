@@ -56,6 +56,21 @@ grep -q '^stereo = lr$' "$tmp/stereo_bad.txt" \
     || { echo "FAIL: invalid --stereo bogus did not clamp to lr:"; cat "$tmp/stereo_bad.txt"; exit 1; }
 echo "ok  --stereo ms/lr appear in print-config; old files and invalid values give lr"
 
+echo "== linear-phase CLI override + default from old preset files"
+./hurusat --print-config --preset warm --linear-phase on > "$tmp/lin_on.txt"
+grep -q '^linear_phase = on$' "$tmp/lin_on.txt" \
+    || { echo "FAIL: --linear-phase on missing from print-config:"; cat "$tmp/lin_on.txt"; exit 1; }
+./hurusat --print-config --preset warm --linear-phase off > "$tmp/lin_off.txt"
+grep -q '^linear_phase = off$' "$tmp/lin_off.txt" \
+    || { echo "FAIL: --linear-phase off missing from print-config:"; cat "$tmp/lin_off.txt"; exit 1; }
+./hurusat --print-config --preset warm > "$tmp/lin_default.txt"
+grep -q '^linear_phase = off$' "$tmp/lin_default.txt" \
+    || { echo "FAIL: preset without linear_phase did not default to off:"; cat "$tmp/lin_default.txt"; exit 1; }
+./hurusat --print-config --linear-phase bogus > "$tmp/lin_bad.txt"
+grep -q '^linear_phase = off$' "$tmp/lin_bad.txt" \
+    || { echo "FAIL: invalid --linear-phase bogus did not clamp to off:"; cat "$tmp/lin_bad.txt"; exit 1; }
+echo "ok  --linear-phase on/off appear in print-config; old files and invalid values give off"
+
 echo "== LFO CLI overrides + defaults from old preset files"
 ./hurusat --print-config --preset warm --lfo 0.8 --lfo-rate 2.5 \
     --lfo-shape saw > "$tmp/lfo.txt"

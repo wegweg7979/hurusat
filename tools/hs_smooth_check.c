@@ -194,6 +194,16 @@ int main(void)
     s1.stereo = HS_STEREO_MS;
     fails += !check_case("stereo lr -> ms", &s0, &s1, 0, 0.5);
 
+    /* 4b. linear_phase off -> on: topology in both paths (instant re-apply,
+     * FIR histories dropped), so pre-step output is identical and final
+     * levels agree; the tone is 100 Hz, below the 800 Hz split, so the
+     * FIR delay itself does not change the settled level. */
+    HsPreset lp0, lp1;
+    base_preset(&lp0, HS_TUBE_CLEAN);
+    lp1 = lp0;
+    lp1.linear_phase = HS_LINEAR_PHASE_ON;
+    fails += !check_case("linear_phase off -> on", &lp0, &lp1, 0, 0.5);
+
     /* 5. per-band mix crossfade: convergence/finiteness (window is
      * wet/dry dominated, so no absolute max-delta requirement) */
     HsPreset m0, m1;

@@ -20,6 +20,7 @@ void hs_preset_default(HsPreset *p)
     p->oversample = 4;
     p->slope = 24;
     p->stereo = HS_STEREO_LR;
+    p->linear_phase = HS_LINEAR_PHASE_OFF;
     p->lfo_rate = 1.0f;
     p->lfo_shape = HS_LFO_SINE;
     p->output_db = 0.0f;
@@ -61,6 +62,8 @@ void hs_preset_clamp(HsPreset *p)
         p->slope = 24;
     if (p->stereo != HS_STEREO_LR && p->stereo != HS_STEREO_MS)
         p->stereo = HS_STEREO_LR;
+    if (p->linear_phase != HS_LINEAR_PHASE_ON)
+        p->linear_phase = HS_LINEAR_PHASE_OFF;
     p->lfo_rate = clampf(p->lfo_rate, 0.05f, 20.0f);
     if (p->lfo_shape < HS_LFO_SINE || p->lfo_shape > HS_LFO_SQUARE)
         p->lfo_shape = HS_LFO_SINE;
@@ -148,6 +151,9 @@ int hs_preset_parse_file(const char *path, HsPreset *p, char *err, size_t errn)
             p->slope = atoi(val);
         } else if (!strcmp(key, "stereo")) {
             p->stereo = !strcmp(val, "ms") ? HS_STEREO_MS : HS_STEREO_LR;
+        } else if (!strcmp(key, "linear_phase")) {
+            p->linear_phase = !strcmp(val, "on") ? HS_LINEAR_PHASE_ON
+                                                 : HS_LINEAR_PHASE_OFF;
         } else if (!strcmp(key, "lfo_rate")) {
             p->lfo_rate = (float)atof(val);
         } else if (!strcmp(key, "lfo_shape")) {
@@ -244,6 +250,9 @@ void hs_preset_print(const HsPreset *p, void (*out)(const char *line, void *ud),
     out(line, ud);
     snprintf(line, sizeof(line), "stereo = %s",
              p->stereo == HS_STEREO_MS ? "ms" : "lr");
+    out(line, ud);
+    snprintf(line, sizeof(line), "linear_phase = %s",
+             p->linear_phase == HS_LINEAR_PHASE_ON ? "on" : "off");
     out(line, ud);
     /* lfo_rate rounds to 3 decimals, trailing zeros trimmed (1.0, 2.5, 0.05) */
     char rate[32];

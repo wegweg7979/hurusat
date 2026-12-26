@@ -252,6 +252,59 @@ int main(int argc, char **argv)
     CHECK(sh->bypassed == 0, "bypassed flag not cleared (%d)", sh->bypassed);
     printf("ok  bypass transparent + publishes bypassed flag\n");
 
+    /* ---- 6. live linear_phase edit via the shared file: a clean 4-band
+     * FIR tree (topology switch in the plugin), an impulse must emerge at
+     * exactly the crossover latency hs_crossover_latency() reports. ---- */
+    {
+        HsPreset d;
+        hs_preset_default(&d);
+        d.bands = 4;
+        d.oversample = 1;
+        d.slope = 24;
+        d.linear_phase = HS_LINEAR_PHASE_ON;
+        d.cross_hz[0] = 150.0f; d.cross_hz[1] = 600.0f; d.cross_hz[2] = 2500.0f;
+        for (int b = 0; b < HS_MAX_BANDS; ++b) {
+            d.band[b].style = HS_CLEAN;
+            d.band[b].drive_db = 0.0f;
+            d.band[b].mix = 1.0f;
+            d.band[b].bass_db = d.band[b].mid_db = 0.0f;
+            d.band[b].treble_db = d.band[b].pres_db = 0.0f;
+            d.band[b].level_db = 0.0f;
+            d.band[b].feedback = 0.0f;
+            d.band[b].dyn = 0.0f;
+            d.band[b].lfo = 0.0f;
+        }
+        d.output_db = 0.0f;
+        d.solo = -1;
+        hs_shared_write_params(sh, &d);
+        HsState *st2 = (HsState *)malloc(sizeof(HsState));
+        hs_init(st2, FS, 2);
+        hs_apply(st2, &d);
+        int T = hs_crossover_latency(st2);
+        free(st2);
+        const int iN = 16 * BLOCK;
+        float *imp = (float *)calloc((size_t)2 * iN, sizeof(float));
+        float *oimp = (float *)calloc((size_t)2 * iN, sizeof(float));
+        imp[2 * 100] = imp[2 * 100 + 1] = 0.25f;
+        for (int pos = 0; pos < iN; pos += BLOCK)
+            host_block(&h, imp + 2 * pos, oimp + 2 * pos, BLOCK);
+        int peak = 0, bad = 0;
+        double resid = 0.0;
+        for (int i = 0; i < iN; ++i) {
+            if (!isfinite(oimp[2 * i])) bad++;
+            if (fabsf(oimp[2 * i]) > fabsf(oimp[2 * peak])) peak = i;
+        }
+        for (int i = 0; i < iN; ++i)
+            if (i != peak && fabsf(oimp[2 * i]) > resid) resid = fabsf(oimp[2 * i]);
+        CHECK(T > 0, "linear-phase crossover latency %d samples (%.2f ms at %d Hz)",
+              T, T * 1000.0 / FS, FS);
+        CHECK(bad == 0 && peak == 100 + T && resid < 1e-4,
+              "live linear_phase edit via shared file: impulse at %d (100+%d), resid %.3g",
+              peak, T, resid);
+        free(imp);
+        free(oimp);
+    }
+
     /* ---- 5b. deactivate clears running ---- */
     host_close(&h);
     CHECK(sh->running == 0, "deactivate clears the running flag");

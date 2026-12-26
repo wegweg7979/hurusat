@@ -276,6 +276,11 @@ int hs_init(HsState *s, int fs, int ch)
     return 0;
 }
 
+int hs_crossover_latency(const HsState *s)
+{
+    return s ? s->lin_latency : 0;
+}
+
 double hs_os_latency(int os)
 {
     int k = 0;
@@ -349,6 +354,157 @@ static void hs_design_filters(HsState *s, const HsPreset *p,
     }
 }
 
+/* ---- linear-phase FIR crossover design ----------------------------------
+ * Per split (fc, slope s with n = s/12) the LP kernel is the symmetric FIR
+ * whose zero-phase magnitude targets |LP_n(f)| = 1/(1+(f/fc)^(2n))
+ * (-6.02 dB at fc, 12n dB/oct in the stopband), designed by frequency
+ * sampling that target on a 4096-point grid, inverse-FFTing, truncating to
+ * the odd length N below and applying a Kaiser window (beta 5 at 12/24
+ * dB/oct, 8 at 48 dB/oct: the deeper stopband target needs the lower
+ * sidelobes); the taps are then scaled to exactly unity DC gain. Length
+ * grows with fs/fc (narrow transition at low fc) with a per-slope constant
+ * tuned so the measured -6 dB point and the 2fc-4fc / 4fc-8fc rolloffs
+ * hold at 48 kHz for fc >= 150 Hz, clamped to [127, 2047] taps; below
+ * ~150 Hz the cap is reached and the @fc point drifts high (documented
+ * in the README). Design runs at apply time into preallocated state:
+ * no allocation, and no work in hs_process beyond the convolution. */
+#define HS_LIN_FFT_N 4096
+
+static _Thread_local double hs_lin_re[HS_LIN_FFT_N];
+static _Thread_local double hs_lin_im[HS_LIN_FFT_N];
+static _Thread_local float  hs_lin_tmp[HS_LIN_MAX_TAPS];
+
+static double hs_lin_i0(double x)
+{
+    double y = x * x * 0.25, sum = 1.0, term = 1.0;
+    for (int k = 1; k <= 60; ++k) {
+        term *= y / ((double)k * (double)k);
+        sum += term;
+        if (term < sum * 1e-15) break;
+    }
+    return sum;
+}
+
+/* Iterative inverse FFT (the + sign / 1/N form the design grid needs). */
+static void hs_lin_ifft(double *re, double *im)
+{
+    const int n = HS_LIN_FFT_N;
+    for (int i = 1, j = 0; i < n; ++i) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            double t;
+            t = re[i]; re[i] = re[j]; re[j] = t;
+            t = im[i]; im[i] = im[j]; im[j] = t;
+        }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        double ang = 2.0 * M_PI / (double)len;
+        double wr = cos(ang), wi = sin(ang);
+        for (int i = 0; i < n; i += len) {
+            double cwr = 1.0, cwi = 0.0;
+            for (int k = 0; k < len / 2; ++k) {
+                int a = i + k, b = a + len / 2;
+                double tr = re[b] * cwr - im[b] * cwi;
+                double ti = re[b] * cwi + im[b] * cwr;
+                re[b] = re[a] - tr; im[b] = im[a] - ti;
+                re[a] += tr;        im[a] += ti;
+                double nwr = cwr * wr - cwi * wi;
+                cwi = cwr * wi + cwi * wr;
+                cwr = nwr;
+            }
+        }
+    }
+    for (int i = 0; i < n; ++i) { re[i] /= n; im[i] /= n; }
+}
+
+static int hs_lin_tap_count(double fc, int slope, int fs)
+{
+    double c = slope == 48 ? 14.0 : slope == 12 ? 10.0 : 8.0;
+    double want = ceil(c * (double)fs / fc);
+    if (want < HS_LIN_MIN_TAPS) want = HS_LIN_MIN_TAPS;
+    if (want > HS_LIN_MAX_TAPS) want = HS_LIN_MAX_TAPS;
+    int n = (int)want;
+    if ((n & 1) == 0) n++;
+    if (n > HS_LIN_MAX_TAPS) n = HS_LIN_MAX_TAPS;
+    return n;
+}
+
+static void hs_lin_clear_histories(HsState *s)
+{
+    memset(s->lin_hist, 0, sizeof(s->lin_hist));
+    memset(s->lin_pos, 0, sizeof(s->lin_pos));
+    memset(s->lin_pool, 0, sizeof(s->lin_pool));
+    memset(s->lin_dpos, 0, sizeof(s->lin_dpos));
+}
+
+static void hs_design_linphase(HsState *s, const HsPreset *p)
+{
+    const int n = p->slope / 12 < 1 ? 1 : p->slope / 12 > 4 ? 4 : p->slope / 12;
+    const double beta = p->slope == 48 ? 8.0 : 5.0;
+    const double i0b = hs_lin_i0(beta);
+    int total = 0;
+    for (int sp = 0; sp < HS_MAX_SPLITS; ++sp) {
+        memset(s->lin_taps[sp], 0, sizeof(s->lin_taps[sp]));
+        s->lin_D[sp] = 0;
+        if (sp >= p->bands - 1) continue;
+        double fc = clampd(p->cross_hz[sp], 10.0, 0.45 * (double)s->fs);
+        int ntaps = hs_lin_tap_count(fc, p->slope, s->fs);
+        int D = (ntaps - 1) / 2;
+        s->lin_D[sp] = D;
+        total += D;
+        for (int k = 0; k < HS_LIN_FFT_N; ++k) {
+            double f = k <= HS_LIN_FFT_N / 2
+                           ? (double)k * (double)s->fs / HS_LIN_FFT_N
+                           : (double)(HS_LIN_FFT_N - k) * (double)s->fs / HS_LIN_FFT_N;
+            double r = f / fc, r2 = r * r, pw = r2;
+            for (int e = 1; e < n; ++e) pw *= r2; /* (f/fc)^(2n) */
+            hs_lin_re[k] = 1.0 / (1.0 + pw);
+            hs_lin_im[k] = 0.0;
+        }
+        hs_lin_ifft(hs_lin_re, hs_lin_im);
+        double sum = 0.0;
+        for (int idx = 0; idx < ntaps; ++idx) {
+            int m = idx - D;
+            double v = hs_lin_re[m < 0 ? m + HS_LIN_FFT_N : m];
+            double ratio = D > 0 ? (double)m / (double)D : 0.0;
+            double w = hs_lin_i0(beta * sqrt(1.0 - ratio * ratio)) / i0b;
+            hs_lin_tmp[idx] = (float)(v * w);
+            sum += v * w;
+        }
+        double scale = sum != 0.0 ? 1.0 / sum : 1.0;
+        s->lin_taps[sp][0] = (float)(hs_lin_tmp[D] * scale);
+        for (int k = 1; k <= D; ++k)
+            /* average the two sides so the stored kernel is exactly
+             * symmetric (zero phase) whatever FFT rounding left */
+            s->lin_taps[sp][k] =
+                (float)(0.5 * ((double)hs_lin_tmp[D + k] + hs_lin_tmp[D - k]) * scale);
+    }
+    s->lin_latency = total;
+    /* Per-band alignment: band k's raw stream is delayed by cum_k (band 0:
+     * D_0; band k < nb-1: sum_{s<=k} D_s; last band: T), so it waits
+     * extra_k = T - cum_k more samples in its delay-pool segment. */
+    int cum = 0, off = 0;
+    for (int b = 0; b < HS_MAX_BANDS; ++b) {
+        int extra = 0;
+        if (b < p->bands - 1) {
+            cum += s->lin_D[b];
+            extra = total - cum;
+        }
+        s->lin_extra[b] = extra;
+        if (extra > 0) {
+            s->lin_delay_off[b] = off;
+            s->lin_delay_len[b] = extra + 1;
+            off += extra + 1;
+        } else {
+            s->lin_delay_off[b] = 0;
+            s->lin_delay_len[b] = 0;
+        }
+    }
+    s->lin_ready = 1;
+}
+
 static void hs_update_dyn(HsState *s, const HsPreset *p)
 {
     for (int b = 0; b < HS_MAX_BANDS; ++b) {
@@ -396,6 +552,7 @@ static void hs_blend_preset(HsPreset *d, const HsPreset *t, float a)
     d->oversample = t->oversample;
     d->slope = t->slope;
     d->stereo = t->stereo;
+    d->linear_phase = t->linear_phase; /* categorical: switches instantly */
     d->lfo_shape = t->lfo_shape; /* categorical: switches instantly, like style */
     d->solo = t->solo;
 #undef BL
@@ -404,7 +561,8 @@ static void hs_blend_preset(HsPreset *d, const HsPreset *t, float a)
 static int hs_preset_converged(const HsPreset *d, const HsPreset *t)
 {
     if (d->bands != t->bands || d->slope != t->slope ||
-        d->stereo != t->stereo || d->lfo_shape != t->lfo_shape ||
+        d->stereo != t->stereo || d->linear_phase != t->linear_phase ||
+        d->lfo_shape != t->lfo_shape ||
         d->oversample != t->oversample || d->solo != t->solo)
         return 0;
     if (fabsf(d->output_db - t->output_db) > 1e-4f ||
@@ -457,14 +615,29 @@ static void hs_apply_keep_lfo(HsState *s, const HsPreset *p)
     s->lfo_anchor_rate = arate;
 }
 
+/* Any crossover frequency differs (exact compare: this gates the FIR
+ * redesign/reset decision, where a sub-Hz drag still changes the kernel). */
+static int hs_cross_differs(const HsPreset *a, const HsPreset *b)
+{
+    for (int sp = 0; sp < HS_MAX_SPLITS; ++sp)
+        if (a->cross_hz[sp] != b->cross_hz[sp]) return 1;
+    return 0;
+}
+
 static void hs_control_update(HsState *s)
 {
-    /* Style/bands/oversample/slope/stereo/solo are topology: apply instantly.
+    /* Style/bands/oversample/slope/stereo/linear_phase/solo are topology:
+     * apply instantly. A crossover-frequency change is topology too while
+     * linear_phase is on (the FIR length/delay changes with it; the FIR
+     * histories are dropped and the new tree refills over its latency).
      * Everything else blends over ~10 ms and slews tone/crossover/feedback
      * coefficients over ~5 ms. */
     int topo = s->tgt.bands != s->cur.bands ||
                s->tgt.slope != s->cur.slope ||
                s->tgt.stereo != s->cur.stereo ||
+               s->tgt.linear_phase != s->cur.linear_phase ||
+               ((s->cur.linear_phase || s->tgt.linear_phase) &&
+                hs_cross_differs(&s->cur, &s->tgt)) ||
                s->tgt.oversample != s->cur.oversample ||
                s->tgt.solo != s->cur.solo;
     for (int b = 0; b < HS_MAX_BANDS; ++b)
@@ -516,10 +689,24 @@ void hs_apply(HsState *s, const HsPreset *in)
 {
     HsPreset p = *in;
     hs_preset_clamp(&p);
-    if (p.slope != s->cur.slope || p.stereo != s->cur.stereo) {
-        /* Slope is a topology change (section count/sign): drop the old
-         * crossover/allpass states so no stale intermediate rings into the
-         * new tree. Band shaper/delay states keep running. */
+    /* Linear-phase bookkeeping, decided against the outgoing preset before
+     * cur is overwritten: a toggle, or (while linphase is on) a bands/slope/
+     * crossover change, redesigns the FIRs and drops the FIR histories and
+     * band-alignment queues (their contents are streams of the old tree);
+     * an unrelated edit (drive, tone, ...) keeps both taps and histories.
+     * Band shaper states keep running, as they do for a slope switch. */
+    int lin_keep = p.linear_phase && s->lin_ready && s->cur.linear_phase &&
+                   p.bands == s->cur.bands && p.slope == s->cur.slope &&
+                   p.stereo == s->cur.stereo &&
+                   !hs_cross_differs(&p, &s->cur);
+    int lin_reset = p.linear_phase != s->cur.linear_phase ||
+                    (p.linear_phase && !lin_keep && s->cur.linear_phase);
+    if (p.slope != s->cur.slope || p.stereo != s->cur.stereo ||
+        p.linear_phase != s->cur.linear_phase) {
+        /* Slope/linear_phase is a topology change (section count/sign, or
+         * IIR tree vs FIR tree): drop the old crossover/allpass states so
+         * no stale intermediate rings into the new tree. Band
+         * shaper/delay states keep running. */
         memset(s->xlp, 0, sizeof(s->xlp));
         memset(s->xhp, 0, sizeof(s->xhp));
         memset(s->ap, 0, sizeof(s->ap));
@@ -542,6 +729,13 @@ void hs_apply(HsState *s, const HsPreset *in)
     s->os_stages = k;
     s->dry_lat = hs_os_latency(1 << k);
     hs_design_filters(s, &p, s->tone_c, s->xlp_c, s->xhp_c, s->ap_c, s->fb_c);
+    if (p.linear_phase) {
+        if (lin_reset) hs_lin_clear_histories(s);
+        if (!lin_keep) hs_design_linphase(s, &p);
+    } else {
+        s->lin_latency = 0;
+        s->lin_ready = 0;
+    }
     hs_update_dyn(s, &p);
     s->tgt = p;
     s->rt_ready = 1;
@@ -791,6 +985,57 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
             float x = ms ? in_ch[c] : *px;
             float bs[HS_MAX_BANDS];
             float rem = x;
+            if (p->linear_phase) {
+                /* Zero-phase FIR tree: each split convolves its input with
+                 * the symmetric LP kernel (cost: one symmetric dot product
+                 * per split; HP is the D-delayed input minus LP, never
+                 * convolved, so LP+HP is exactly a D-sample delay and the
+                 * band sum telescopes to a pure T-sample delay, T = sum D_s).
+                 * Band k then waits extra_k = T - cum_k samples in its
+                 * alignment segment so every band lines up at delay T. */
+                for (int sp = 0; sp < nb - 1; ++sp) {
+                    const int D = s->lin_D[sp];
+                    float *hist = s->lin_hist[sp][c];
+                    const float *taps = s->lin_taps[sp];
+                    int pos = s->lin_pos[sp][c];
+                    hist[pos] = rem;
+                    int cen = (pos - D) & (HS_LIN_HIST_M - 1);
+                    /* symmetric pairs, 4 accumulators (fixed order) */
+                    float a0 = taps[0] * hist[cen], a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    int k = 1;
+                    for (; k + 3 <= D; k += 4) {
+                        a0 += taps[k]     * (hist[(cen + k) & (HS_LIN_HIST_M - 1)] +
+                                             hist[(cen - k) & (HS_LIN_HIST_M - 1)]);
+                        a1 += taps[k + 1] * (hist[(cen + k + 1) & (HS_LIN_HIST_M - 1)] +
+                                             hist[(cen - k - 1) & (HS_LIN_HIST_M - 1)]);
+                        a2 += taps[k + 2] * (hist[(cen + k + 2) & (HS_LIN_HIST_M - 1)] +
+                                             hist[(cen - k - 2) & (HS_LIN_HIST_M - 1)]);
+                        a3 += taps[k + 3] * (hist[(cen + k + 3) & (HS_LIN_HIST_M - 1)] +
+                                             hist[(cen - k - 3) & (HS_LIN_HIST_M - 1)]);
+                    }
+                    for (; k <= D; ++k)
+                        a0 += taps[k] * (hist[(cen + k) & (HS_LIN_HIST_M - 1)] +
+                                         hist[(cen - k) & (HS_LIN_HIST_M - 1)]);
+                    float lp = (a0 + a1) + (a2 + a3);
+                    bs[sp] = lp;
+                    rem = hist[cen] - lp; /* HP = delayed input - LP */
+                    s->lin_pos[sp][c] = (pos + 1) & (HS_LIN_HIST_M - 1);
+                }
+                bs[nb - 1] = rem;
+                for (int b = 0; b < nb; ++b) {
+                    int extra = s->lin_extra[b];
+                    if (extra <= 0) continue;
+                    float *pool = s->lin_pool[c] + s->lin_delay_off[b];
+                    int len = s->lin_delay_len[b];
+                    int dp = s->lin_dpos[b][c];
+                    pool[dp] = bs[b];
+                    int rd = dp - extra;
+                    if (rd < 0) rd += len;
+                    bs[b] = pool[rd];
+                    if (++dp >= len) dp = 0;
+                    s->lin_dpos[b][c] = dp;
+                }
+            } else {
             for (int sp = 0; sp < nb - 1; ++sp) {
                 float lp = rem, hp = rem;
                 for (int sec = 0; sec < xsec; ++sec) {
@@ -814,6 +1059,7 @@ static void hs_process_chunk(HsState *s, float *buf, int frames)
                     for (int sec = 0; sec < apsec; ++sec)
                         y = bq_tick(&s->ap_c[j][c][sec], &s->ap[k][j][c][sec], y);
                 bs[k] = y;
+            }
             }
 
             float sum = 0.0f;

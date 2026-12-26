@@ -157,6 +157,14 @@ void GuiTests::clamping()
     badStereo.stereo = 7;
     sat.setRawPreset(badStereo);
     QCOMPARE(sat.rawPreset().stereo, HS_STEREO_LR);
+    // anything but on in a raw preset clamps linear_phase to off
+    HsPreset badLin = threeBands();
+    badLin.linear_phase = 7;
+    sat.setRawPreset(badLin);
+    QCOMPARE(sat.rawPreset().linear_phase, HS_LINEAR_PHASE_OFF);
+    badLin.linear_phase = HS_LINEAR_PHASE_ON;
+    sat.setRawPreset(badLin);
+    QCOMPARE(sat.rawPreset().linear_phase, HS_LINEAR_PHASE_ON);
     // an invalid lfo shape/rate in a raw preset clamps to sine / range
     HsPreset badLfo = threeBands();
     badLfo.lfo_shape = 7;
@@ -210,6 +218,7 @@ void GuiTests::presetRoundTrip()
     p.oversample = 8;
     p.slope = 48;
     p.stereo = HS_STEREO_MS;
+    p.linear_phase = HS_LINEAR_PHASE_ON;
     p.lfo_rate = 2.5f;
     p.lfo_shape = HS_LFO_TRI;
     p.band[0].lfo = -0.25f;
@@ -225,6 +234,7 @@ void GuiTests::presetRoundTrip()
     QCOMPARE(sat.oversample(), 8);
     QCOMPARE(sat.rawPreset().slope, 48);
     QCOMPARE(sat.rawPreset().stereo, HS_STEREO_MS);
+    QCOMPARE(sat.rawPreset().linear_phase, HS_LINEAR_PHASE_ON);
     QVERIFY(qAbs(sat.rawPreset().lfo_rate - 2.5f) < 0.01f);
     QCOMPARE(sat.rawPreset().lfo_shape, HS_LFO_TRI);
     QVERIFY(qAbs(sat.rawPreset().band[0].lfo + 0.25f) < 0.005f);
@@ -244,6 +254,7 @@ void GuiTests::sharedRoundTrip()
     p.oversample = 4;
     p.slope = 12;
     p.stereo = HS_STEREO_MS;
+    p.linear_phase = HS_LINEAR_PHASE_ON;
     p.lfo_rate = 3.25f;
     p.lfo_shape = HS_LFO_SQUARE;
     p.band[2].lfo = -0.6f;
@@ -259,6 +270,7 @@ void GuiTests::sharedRoundTrip()
     QCOMPARE(got.oversample, 4);
     QCOMPARE(got.slope, 12);
     QCOMPARE(got.stereo, HS_STEREO_MS);
+    QCOMPARE(got.linear_phase, HS_LINEAR_PHASE_ON);
     QVERIFY(qAbs(got.lfo_rate - 3.25f) < 0.001f);
     QCOMPARE(got.lfo_shape, HS_LFO_SQUARE);
     QVERIFY(qAbs(got.band[2].lfo + 0.6f) < 0.001f);

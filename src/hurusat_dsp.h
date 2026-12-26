@@ -1,6 +1,7 @@
 /* hurusat_dsp.h - multiband saturation DSP core (pure C, no dependencies).
  *
- * Split into up to 6 bands with Linkwitz-Riley crossovers, run each band
+ * Split into up to 6 bands with Linkwitz-Riley crossovers (or, with
+ * linear_phase on, a zero-phase complementary FIR tree), run each band
  * through a drive -> oversampled waveshaper -> DC block -> tone stack ->
  * level -> mix chain, sum. Shared by the CLI and (later) the GUI/plugin.
  */
@@ -62,6 +63,9 @@ typedef struct {
 #define HS_STEREO_LR 0  /* channels run as L/R (default, existing behaviour) */
 #define HS_STEREO_MS 1  /* channels run as mid/side: M = (L+R)/2, S = (L-R)/2 */
 
+#define HS_LINEAR_PHASE_OFF 0 /* minimum-phase LR tree (default, existing) */
+#define HS_LINEAR_PHASE_ON  1 /* zero-phase complementary FIR tree */
+
 typedef enum {
     HS_LFO_SINE = 0,    /* sin(2*pi*p) */
     HS_LFO_TRI,         /* p < 0.5 ? -1+4p : 3-4p */
@@ -75,6 +79,7 @@ typedef struct {
     int oversample;                /* 1, 2, 4 or 8 */
     int slope;                     /* crossover slope dB/oct: 12, 24 or 48 */
     int stereo;                    /* HS_STEREO_LR or HS_STEREO_MS */
+    int linear_phase;              /* HS_LINEAR_PHASE_OFF (default) or _ON */
     float lfo_rate;                /* LFO rate in Hz, 0.05..20 */
     int lfo_shape;                 /* HsLfoShape */
     float output_db;               /* -60..+18 */
@@ -109,6 +114,22 @@ typedef struct {
 /* ---- per band / channel state ------------------------------------------- */
 
 #define HS_HB_M 64 /* halfband history ring (long kernel: 48 taps per phase) */
+
+/* Linear-phase FIR crossover (linear_phase = on). Per split at fc with
+ * slope s dB/oct (n = s/12): a symmetric (zero-phase) FIR LP whose magnitude
+ * targets 1/(1+(f/fc)^(2n)), odd length N in [HS_LIN_MIN_TAPS,
+ * HS_LIN_MAX_TAPS], D = (N-1)/2 centre delay. The HP branch is not stored:
+ * HP = (input delayed by D) - LP, so LP+HP is exactly a D-sample delay by
+ * construction. History rings are pow2sized >= max taps. Band alignment
+ * delay lines share one pool per channel: band k needs extra_k = T - cum_k
+ * samples (T = sum of all D_s, cum_k = sum_{s<=k} D_s, last band 0); the
+ * pool holds sum(extra_k+1) in the worst case (5 splits at Dmax, 6 bands:
+ * 4092+3069+2046+1023 = 10230, plus per-segment +1 ring slots => 10240). */
+#define HS_LIN_MAX_TAPS      2047
+#define HS_LIN_MIN_TAPS      127
+#define HS_LIN_MAX_HALF      1024  /* centre tap + Dmax pair taps */
+#define HS_LIN_HIST_M        2048  /* pow2 ring >= HS_LIN_MAX_TAPS */
+#define HS_LIN_DELAY_POOL_M  10240 /* per channel, see above */
 
 typedef struct {
     float hist[HS_HB_M];   /* up: input history; down: even stream */
@@ -152,6 +173,23 @@ typedef struct {
      * j > k so all bands sum to a flat-magnitude allpass. */
     HsBqC ap_c[HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_APSEC];
     HsBqSf ap[HS_MAX_BANDS][HS_MAX_SPLITS][HS_MAX_CH][HS_MAX_APSEC];
+    /* Linear-phase FIR tree (only used when cur.linear_phase is on; the
+     * biquad tree above is untouched and kept for the off path). lin_taps
+     * stores half the symmetric LP kernel: index 0 is the centre tap,
+     * index k >= 1 the pair at +/-k. lin_hist is the per-split input
+     * history ring; lin_pool holds the per-band alignment delay segments
+     * (lin_delay_off/len per band, same layout in each channel). */
+    float lin_taps[HS_MAX_SPLITS][HS_LIN_MAX_HALF];
+    float lin_hist[HS_MAX_SPLITS][HS_MAX_CH][HS_LIN_HIST_M];
+    int   lin_pos[HS_MAX_SPLITS][HS_MAX_CH];
+    int   lin_D[HS_MAX_SPLITS];
+    int   lin_latency;    /* deepest-path delay T = sum D_s (0 if lin off) */
+    int   lin_extra[HS_MAX_BANDS];   /* per-band alignment delay */
+    int   lin_delay_off[HS_MAX_BANDS];
+    int   lin_delay_len[HS_MAX_BANDS];
+    float lin_pool[HS_MAX_CH][HS_LIN_DELAY_POOL_M];
+    int   lin_dpos[HS_MAX_BANDS][HS_MAX_CH];
+    int   lin_ready;      /* lin_* describes cur (skip redundant redesign) */
     /* per-band feedback filter + dynamics detector constants */
     HsBqC fb_c[HS_MAX_BANDS];
     int   dyn_dir[HS_MAX_BANDS];       /* -1 gate, 0 off, +1 compress */
@@ -182,7 +220,8 @@ int  hs_init(HsState *s, int fs, int ch);
  * usual hs_init + hs_apply setup therefore starts the LFO at phase 0). */
 void hs_apply(HsState *s, const HsPreset *p);
 /* Same as hs_apply but smooths preset changes: topology (style/bands/oversample/
- * slope/stereo/solo/per-band style) applies instantly; other parameters blend over ~10 ms
+ * slope/stereo/linear_phase/solo/per-band style, and crossover frequencies
+ * while linear_phase is on) applies instantly; other parameters blend over ~10 ms
  * and tone/crossover/feedback coefficients slew over ~5 ms (per-band lfo
  * amounts and lfo_rate blend like drive; lfo_shape switches instantly, like
  * style). The first call after init applies instantly, matching the
@@ -194,6 +233,12 @@ void hs_process(HsState *s, float *buf, int frames);
 
 /* Latency (in frames at base rate) the oversampler adds for factor os. */
 double hs_os_latency(int os);
+
+/* Added crossover latency of the live preset, in frames at the state's fs:
+ * the linear-phase FIR tree's deepest-path delay sum_s D_s, or 0 for the
+ * minimum-phase LR tree. A wet (non-clean) band adds hs_os_latency() on top
+ * of this (its dry part is fractionally delayed to match, as before). */
+int hs_crossover_latency(const HsState *s);
 
 /* ---- presets ------------------------------------------------------------ */
 

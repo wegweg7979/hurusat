@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "hurusat_dsp.h"
 
@@ -384,6 +385,451 @@ static void test_slopes(void)
                   "live slope switch settles flat and finite");
             p = q; /* next switch starts from this slope */
         }
+    }
+}
+
+static double max_diff(const float *a, const float *b, int n);
+
+/* Magnitude and group delay (samples) of an impulse response at f, from
+ * S0 = sum h[n] e^{-iwn} and S1 = sum n h[n] e^{-iwn}: tau = Re(S1/S0),
+ * the exact local group delay (no phase unwrapping needed). */
+static double imp_mag_tau(const float *h, int n, double f, double *mag)
+{
+    double w = 2.0 * M_PI * f / FS;
+    double sr = cos(w), si = -sin(w), pr = 1.0, pi = 0.0;
+    double s0r = 0.0, s0i = 0.0, s1r = 0.0, s1i = 0.0;
+    for (int i = 0; i < n; ++i) {
+        s0r += h[i] * pr;        s0i += h[i] * pi;
+        s1r += i * h[i] * pr;    s1i += i * h[i] * pi;
+        double nr = pr * sr - pi * si;
+        pi = pr * si + pi * sr;
+        pr = nr;
+    }
+    if (mag) *mag = hypot(s0r, s0i);
+    return (s1r * s0r + s1i * s0i) / (s0r * s0r + s0i * s0i + 1e-300);
+}
+
+static void test_linear_phase(void)
+{
+    static const int slopes[3] = { 12, 24, 48 };
+    static const float cross4[3] = { 150, 600, 2500 };
+    static const float cross6[5] = { 150, 600, 2500, 7000, 12000 };
+
+    /* Band sum flatness + latency, same multi-sine probe as the slopes test. */
+    {
+        enum { LEAD = 4096, TOT = LEAD + FFT_N, KMAX = 6144 };
+        static float in[2 * TOT], out[2 * TOT];
+        for (int i = 0; i < TOT; ++i) in[2 * i] = in[2 * i + 1] = 0.0f;
+        for (int k = 8; k <= KMAX; k += 7) {
+            double f = (double)k * FS / FFT_N;
+            double ph = 0.3 * k;
+            for (int i = 0; i < TOT; ++i)
+                in[2 * i] += (float)(0.01 * sin(2.0 * M_PI * f * i / FS + ph));
+        }
+        for (int i = 0; i < TOT; ++i) in[2 * i + 1] = in[2 * i];
+        float mi[FFT_N / 2];
+        spectrum(in + 2 * LEAD, FFT_N, mi);
+        for (int si = 0; si < 3; ++si) {
+            for (int cfg = 0; cfg < 2; ++cfg) {
+                HsPreset p = base_preset(HS_CLEAN, 0, 1);
+                p.slope = slopes[si];
+                p.linear_phase = HS_LINEAR_PHASE_ON;
+                p.bands = cfg ? 6 : 4;
+                for (int s = 0; s < p.bands - 1; ++s)
+                    p.cross_hz[s] = cfg ? cross6[s] : cross4[s];
+                for (int b = 0; b < p.bands; ++b) p.band[b].style = HS_CLEAN;
+                HsState st;
+                setup(&st, &p);
+                int dsum = 0;
+                for (int s = 0; s < p.bands - 1; ++s) dsum += st.lin_D[s];
+                memcpy(out, in, sizeof(out));
+                run_mono(&st, out, TOT);
+                float mo[FFT_N / 2];
+                spectrum(out + 2 * LEAD, FFT_N, mo);
+                double worst = 0.0;
+                int worst_bin = 0;
+                for (int k = 8; k <= KMAX; k += 7) {
+                    double d = fabs((double)mo[k] - mi[k]);
+                    if (d > worst) { worst = d; worst_bin = k; }
+                }
+                printf("     lin slope %2d, %d-band clean sum: max |dB| %.3f at %.0f Hz, "
+                       "latency %d samples (%.2f ms)\n",
+                       slopes[si], p.bands, worst,
+                       worst_bin * (double)FS / FFT_N,
+                       hs_crossover_latency(&st),
+                       hs_crossover_latency(&st) * 1000.0 / FS);
+                char what[96];
+                snprintf(what, sizeof(what),
+                         "linear-phase %d dB/oct %d-band sum flat (<=0.05 dB)",
+                         slopes[si], p.bands);
+                check(worst <= 0.05, what);
+                check(hs_crossover_latency(&st) == dsum && dsum > 0,
+                      "linear-phase latency is the deepest-path delay sum");
+            }
+        }
+    }
+
+    /* Crossover point (-6 dB at fc) and stopband rolloff, solo band 0 of a
+     * 2-band clean preset at each preset crossover frequency. */
+    {
+        static const float fcs[4] = { 150, 250, 600, 2500 };
+        for (int si = 0; si < 3; ++si) {
+            for (int fi = 0; fi < 4; ++fi) {
+                HsPreset p = base_preset(HS_CLEAN, 0, 1);
+                p.slope = slopes[si];
+                p.linear_phase = HS_LINEAR_PHASE_ON;
+                p.bands = 2;
+                p.cross_hz[0] = fcs[fi];
+                p.solo = 0;
+                double g1 = solo_gain_db(&p, fcs[fi]);
+                double g2 = solo_gain_db(&p, 2.0 * fcs[fi]);
+                double g4 = solo_gain_db(&p, 4.0 * fcs[fi]);
+                double g8 = solo_gain_db(&p, 8.0 * fcs[fi]);
+                double oct1 = g2 - g4, oct2 = g4 - g8;
+                printf("     lin slope %2d LP (fc=%.0f): %+.2f dB @fc; rolloff "
+                       "%.2f dB/oct (2-4fc), %.2f dB/oct (4-8fc)\n",
+                       slopes[si], fcs[fi], g1, oct1, oct2);
+                char what[96];
+                snprintf(what, sizeof(what),
+                         "linear-phase %d dB/oct LP -6 dB at fc=%.0f (+/-0.3 dB)",
+                         slopes[si], fcs[fi]);
+                check(fabs(g1 + 6.0) <= 0.3, what);
+                snprintf(what, sizeof(what),
+                         "linear-phase %d dB/oct LP rolloff at fc=%.0f within 3 dB/oct",
+                         slopes[si], fcs[fi]);
+                check(fabs(oct1 - slopes[si]) <= 3.0 && fabs(oct2 - slopes[si]) <= 3.0,
+                      what);
+            }
+        }
+    }
+
+    /* Impulse responses: solo LP symmetric around its centre tap (zero
+     * phase), clean band sum a pure delay (single impulse at T), and the
+     * band-sum group delay constant at T in lin mode vs varying in
+     * minimum-phase mode. */
+    for (int si = 0; si < 3; ++si) {
+        static float buf[16384 * 2], h[16384];
+        HsPreset p = base_preset(HS_CLEAN, 0, 1);
+        p.slope = slopes[si];
+        p.linear_phase = HS_LINEAR_PHASE_ON;
+        p.bands = 2;
+        p.cross_hz[0] = 250.0f;
+        p.solo = 0;
+        HsState st;
+        setup(&st, &p);
+        int D = st.lin_D[0];
+        memset(buf, 0, sizeof(buf));
+        buf[0] = buf[1] = 1e-3f;
+        hs_process(&st, buf, 16384);
+        int peak = 0;
+        for (int i = 0; i < 16384; ++i)
+            if (fabsf(buf[2 * i]) > fabsf(buf[2 * peak])) peak = i;
+        double asym = 0.0;
+        double pk = fabsf(buf[2 * peak]);
+        for (int k = 0; k <= D; ++k) {
+            double d = fabs((double)buf[2 * (D - k)] - (double)buf[2 * (D + k)]);
+            if (d > asym) asym = d;
+        }
+        printf("     lin slope %2d solo LP impulse: peak at %d (D=%d), "
+               "max asymmetry %.3g (peak %.3g)\n",
+               slopes[si], peak, D, asym, pk);
+        check(peak == D && asym <= 1e-3 * pk,
+              "linear-phase LP impulse is symmetric around the centre tap");
+
+        for (int lin = 1; lin >= 0; --lin) {
+            HsPreset q = base_preset(HS_CLEAN, 0, 1);
+            q.slope = slopes[si];
+            q.linear_phase = lin;
+            q.bands = 4;
+            for (int s = 0; s < 3; ++s) q.cross_hz[s] = cross4[s];
+            for (int b = 0; b < 4; ++b) q.band[b].style = HS_CLEAN;
+            HsState st2;
+            setup(&st2, &q);
+            int T = hs_crossover_latency(&st2);
+            memset(buf, 0, sizeof(buf));
+            buf[0] = buf[1] = 1e-3f;
+            hs_process(&st2, buf, 16384);
+            for (int i = 0; i < 16384; ++i) h[i] = buf[2 * i] / 1e-3f;
+            double mn = 1e30, mx = -1e30;
+            for (int j = 0; j <= 200; ++j) {
+                double f = 20.0 * pow(18000.0 / 20.0, j / 200.0);
+                double tau = imp_mag_tau(h, 16384, f, NULL);
+                if (tau < mn) mn = tau;
+                if (tau > mx) mx = tau;
+            }
+            printf("     slope %2d %s band-sum group delay 20 Hz-18 kHz: "
+                   "min %.2f max %.2f variation %.2f samples (T=%d)\n",
+                   slopes[si], lin ? "lin" : "min", mn, mx, mx - mn, T);
+            if (lin) {
+                int pk2 = 0;
+                for (int i = 0; i < 16384; ++i)
+                    if (fabsf(h[i]) > fabsf(h[pk2])) pk2 = i;
+                double resid = 0.0;
+                for (int i = 0; i < 16384; ++i)
+                    if (i != pk2 && fabsf(h[i]) > resid) resid = fabsf(h[i]);
+                check(pk2 == T && resid < 1e-3,
+                      "linear-phase band sum is a pure delay by T");
+                check(mx - mn < 0.05 && fabs(mn - T) < 0.05,
+                      "linear-phase group delay is constant = latency");
+            } else {
+                check(mx - mn > 10.0,
+                      "minimum-phase group delay varies with frequency");
+            }
+        }
+    }
+
+    /* LP magnitude, lin vs minimum-phase (fc=250 solo band 0, from impulse
+     * DFTs): max dB difference where the min-phase magnitude is >= -50 dB
+     * (below that both are deep in the stopband and a dB difference of two
+     * tiny numbers is meaningless). */
+    for (int si = 0; si < 3; ++si) {
+        static float hl[16384], hm[16384], buf[16384 * 2];
+        double worst = 0.0, wf = 0.0;
+        for (int lin = 1; lin >= 0; --lin) {
+            HsPreset p = base_preset(HS_CLEAN, 0, 1);
+            p.slope = slopes[si];
+            p.linear_phase = lin;
+            p.bands = 2;
+            p.cross_hz[0] = 250.0f;
+            p.solo = 0;
+            HsState st;
+            setup(&st, &p);
+            memset(buf, 0, sizeof(buf));
+            buf[0] = buf[1] = 1e-3f;
+            hs_process(&st, buf, 16384);
+            float *hh = lin ? hl : hm;
+            for (int i = 0; i < 16384; ++i) hh[i] = buf[2 * i] / 1e-3f;
+        }
+        for (int j = 0; j <= 400; ++j) {
+            double f = 20.0 * pow(18000.0 / 20.0, j / 400.0);
+            double ml = 0.0, mm = 0.0;
+            imp_mag_tau(hl, 16384, f, &ml);
+            imp_mag_tau(hm, 16384, f, &mm);
+            if (mm >= pow(10.0, -50.0 / 20.0)) {
+                double d = fabs(20.0 * log10(ml + 1e-300) - 20.0 * log10(mm + 1e-300));
+                if (d > worst) { worst = d; wf = f; }
+            }
+        }
+        printf("     slope %2d LP magnitude lin vs min (fc=250, min>=-50 dB): "
+               "max diff %.2f dB at %.0f Hz\n", slopes[si], worst, wf);
+        char what[96];
+        snprintf(what, sizeof(what),
+                 "linear-phase %d dB/oct LP magnitude close to min-phase (<=2 dB)",
+                 slopes[si]);
+        check(worst <= 2.0, what);
+    }
+
+    /* Live linear_phase toggle and crossover change through hs_apply_rt:
+     * topology changes (histories dropped, latency follows), finite, and
+     * settling back to the flat sum in both modes. */
+    {
+        static float buf[16384 * 2];
+        HsPreset p = base_preset(HS_CLEAN, 0, 1);
+        p.slope = 24;
+        p.bands = 4;
+        for (int s = 0; s < 3; ++s) p.cross_hz[s] = cross4[s];
+        for (int b = 0; b < 4; ++b) p.band[b].style = HS_CLEAN;
+        HsState st;
+        setup(&st, &p);
+        make_sine(buf, 4096, 1000.0, -12.0);
+        run_mono(&st, buf, 4096);
+        HsPreset q = p;
+        q.linear_phase = HS_LINEAR_PHASE_ON;
+        hs_apply_rt(&st, &q);
+        memset(buf, 0, sizeof(buf));
+        buf[2 * 100] = buf[2 * 100 + 1] = 1e-3f;
+        hs_process(&st, buf, 8192);
+        int bad = 0, peak = 0;
+        double resid = 0.0;
+        int T = hs_crossover_latency(&st);
+        for (int i = 0; i < 8192; ++i) {
+            if (!isfinite(buf[2 * i])) bad++;
+            if (fabsf(buf[2 * i]) > fabsf(buf[2 * peak])) peak = i;
+        }
+        for (int i = 0; i < 8192; ++i)
+            if (i != peak && fabs((double)buf[2 * i]) > resid) resid = fabs((double)buf[2 * i]);
+        printf("     live rt toggle to lin: impulse peak at %d (expect %d), "
+               "latency %d, resid %.3g\n", peak, 100 + T, T, resid);
+        check(bad == 0 && peak == 100 + T && resid < 1e-5,
+              "live rt linear_phase toggle resets states to the new tree");
+        q.linear_phase = HS_LINEAR_PHASE_OFF;
+        hs_apply_rt(&st, &q);
+        make_sine(buf, 16384, 1000.0, -12.0);
+        run_mono(&st, buf, 16384);
+        for (int i = 0; i < 32768; ++i) if (!isfinite(buf[i])) bad++;
+        double e = 0.0;
+        for (int i = 8192; i < 16384; ++i) e += (double)buf[2 * i] * buf[2 * i];
+        e /= 8192.0;
+        double gain = 10.0 * log10(e + 1e-30) - (-12.0 - 3.0102999566);
+        printf("     live rt toggle back to min: settled 1 kHz gain %+.3f dB, "
+               "latency now %d\n", gain, hs_crossover_latency(&st));
+        check(bad == 0 && fabs(gain) < 0.05 && hs_crossover_latency(&st) == 0,
+              "live rt toggle back settles flat and finite, latency 0");
+        /* crossover change while lin is on is a topology change too */
+        q = p;
+        q.linear_phase = HS_LINEAR_PHASE_ON;
+        hs_apply_rt(&st, &q);
+        make_sine(buf, 4096, 1000.0, -12.0);
+        run_mono(&st, buf, 4096);
+        q.cross_hz[0] = 300.0f;
+        hs_apply_rt(&st, &q);
+        memset(buf, 0, sizeof(buf));
+        buf[2 * 100] = buf[2 * 100 + 1] = 1e-3f;
+        hs_process(&st, buf, 8192);
+        T = hs_crossover_latency(&st);
+        peak = 0;
+        for (int i = 0; i < 8192; ++i) {
+            if (!isfinite(buf[2 * i])) bad++;
+            if (fabsf(buf[2 * i]) > fabsf(buf[2 * peak])) peak = i;
+        }
+        printf("     live rt cross change in lin mode: impulse peak at %d "
+               "(expect %d), latency %d\n", peak, 100 + T, T);
+        check(bad == 0 && peak == 100 + T,
+              "live rt crossover change in lin mode redesigns and resets");
+    }
+
+    /* Mid/side and the LFO run unchanged on the FIR bands. */
+    {
+        static float inb[16384 * 2], bl[16384 * 2], bm[16384 * 2];
+        for (int i = 0; i < 16384; ++i) {
+            double a = 0.30 * sin(2.0 * M_PI * 1000.0 * i / FS);
+            double b = 0.20 * sin(2.0 * M_PI * 2500.0 * i / FS + 0.4);
+            inb[2 * i] = (float)(a + b);
+            inb[2 * i + 1] = (float)(a - b);
+        }
+        HsPreset p = base_preset(HS_CLEAN, 0, 1);
+        p.slope = 24;
+        p.linear_phase = HS_LINEAR_PHASE_ON;
+        p.bands = 4;
+        for (int s = 0; s < 3; ++s) p.cross_hz[s] = cross4[s];
+        for (int b = 0; b < 4; ++b) p.band[b].style = HS_CLEAN;
+        HsState st;
+        setup(&st, &p);
+        memcpy(bl, inb, sizeof(bl));
+        run_mono(&st, bl, 16384);
+        HsPreset q = p;
+        q.stereo = HS_STEREO_MS;
+        setup(&st, &q);
+        memcpy(bm, inb, sizeof(bm));
+        run_mono(&st, bm, 16384);
+        double d = max_diff(bl, bm, 32768);
+        printf("     lin clean 4-band: max |ms-lr| %.3g\n", d);
+        check(d < 1e-4, "linear-phase clean ms output equals lr output");
+        /* saturating + LFO-modulated in ms mode: finite and bounded */
+        HsPreset r = base_preset(HS_TUBE_JUICY, 12.0f, 4);
+        r.slope = 48;
+        r.linear_phase = HS_LINEAR_PHASE_ON;
+        r.stereo = HS_STEREO_MS;
+        r.bands = 4;
+        for (int s = 0; s < 3; ++s) r.cross_hz[s] = cross4[s];
+        for (int b = 0; b < 4; ++b) r.band[b] = r.band[0];
+        r.band[0].lfo = 1.0f;
+        r.lfo_rate = 2.0f;
+        setup(&st, &r);
+        make_sine(inb, 16384, 1000.0, -12.0);
+        run_mono(&st, inb, 16384);
+        int bad = 0;
+        double worst = 0.0;
+        for (int i = 0; i < 32768; ++i) {
+            if (!isfinite(inb[i])) bad++;
+            if (fabsf(inb[i]) > worst) worst = fabsf(inb[i]);
+        }
+        printf("     lin + ms + LFO saturating: peak %.2f\n", worst);
+        check(bad == 0 && worst < 20.0,
+              "linear-phase runs finite in ms mode with the LFO");
+    }
+
+    /* Chunk-size invariance in lin mode (the crossover is per-sample FIR
+     * state, exactly as the IIR tree was). */
+    {
+        static float a[8192 * 2], b[8192 * 2];
+        HsPreset p = base_preset(HS_TUBE_JUICY, 12.0f, 4);
+        p.slope = 48;
+        p.linear_phase = HS_LINEAR_PHASE_ON;
+        p.bands = 4;
+        for (int s = 0; s < 3; ++s) p.cross_hz[s] = cross4[s];
+        for (int bb = 0; bb < 4; ++bb) p.band[bb] = p.band[0];
+        unsigned rng = 7;
+        for (int i = 0; i < 8192; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            float v = 0.4f * sin(2.0 * M_PI * 997.0 * i / FS) +
+                      (((rng >> 8) * (1.0f / 16777216.0f)) - 0.5f) * 0.2f;
+            a[2 * i] = v;
+            a[2 * i + 1] = 0.7f * v;
+        }
+        memcpy(b, a, sizeof(a));
+        HsState st;
+        setup(&st, &p);
+        hs_process(&st, a, 8192);
+        setup(&st, &p);
+        for (int pos = 0; pos < 8192; pos += 37)
+            hs_process(&st, b + (size_t)pos * 2, pos + 37 <= 8192 ? 37 : 8192 - pos);
+        double d = max_diff(a, b, 16384);
+        printf("     lin chunk invariance: max diff %.3g\n", d);
+        check(d == 0.0, "linear-phase chunk-size invariance (37 vs whole)");
+    }
+
+    /* Mono path (ch == 1): the FIR tree runs on channel 0 alone and the
+     * clean sum is still the pure T delay. */
+    {
+        HsPreset p = base_preset(HS_CLEAN, 0, 1);
+        p.slope = 24;
+        p.linear_phase = HS_LINEAR_PHASE_ON;
+        p.bands = 2;
+        p.cross_hz[0] = 250.0f;
+        HsState st;
+        hs_init(&st, FS, 1);
+        hs_apply(&st, &p);
+        int T = hs_crossover_latency(&st);
+        static float buf[4096];
+        memset(buf, 0, sizeof(buf));
+        buf[100] = 1e-3f;
+        hs_process(&st, buf, 4096);
+        int peak = 0, bad = 0;
+        for (int i = 0; i < 4096; ++i) {
+            if (!isfinite(buf[i])) bad++;
+            if (fabsf(buf[i]) > fabsf(buf[peak])) peak = i;
+        }
+        printf("     lin mono: impulse peak at %d (expect %d)\n", peak, 100 + T);
+        check(bad == 0 && peak == 100 + T && T > 0,
+              "linear-phase mono sum is a pure delay");
+    }
+
+    /* CPU: 10 s of stereo at 48 kHz through a 6-band 48 dB/oct clean
+     * lin-phase preset (oversample 1, so this is the crossover cost on top
+     * of the per-band tone/level path the min-phase tree also pays). */
+    {
+        HsPreset p = base_preset(HS_CLEAN, 0, 1);
+        p.slope = 48;
+        p.linear_phase = HS_LINEAR_PHASE_ON;
+        p.bands = 6;
+        for (int s = 0; s < 5; ++s) p.cross_hz[s] = cross6[s];
+        for (int b = 0; b < 6; ++b) p.band[b].style = HS_CLEAN;
+        HsState st;
+        setup(&st, &p);
+        const int N = FS * 10;
+        float *buf = malloc(sizeof(float) * 2 * N);
+        if (!buf) { check(0, "cpu buffer alloc"); return; }
+        unsigned rng = 42;
+        for (int i = 0; i < 2 * N; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            buf[i] = (((rng >> 8) * (1.0f / 16777216.0f)) - 0.5f) * 0.5f;
+        }
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        hs_process(&st, buf, N);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double dt = (double)(t1.tv_sec - t0.tv_sec) +
+                    (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+        int bad = 0;
+        for (int i = 0; i < 2 * N; ++i) if (!isfinite(buf[i])) bad++;
+        printf("     lin CPU, 6-band 48 dB/oct clean: 10 s stereo in %.3f s "
+               "(realtime x%.1f), latency %d samples %.2f ms\n",
+               dt, 10.0 / dt, hs_crossover_latency(&st),
+               hs_crossover_latency(&st) * 1000.0 / FS);
+        check(bad == 0 && 10.0 / dt >= 10.0,
+              "linear-phase CPU keeps >=10x realtime (6-band 48 dB/oct)");
+        free(buf);
     }
 }
 
@@ -1503,6 +1949,7 @@ static void test_preset_roundtrip(void)
     p.bands = 2;
     p.slope = 48;
     p.stereo = HS_STEREO_MS;
+    p.linear_phase = HS_LINEAR_PHASE_ON;
     p.lfo_rate = 2.5f;
     p.lfo_shape = HS_LFO_SAW;
     p.cross_hz[0] = 600.0f;
@@ -1532,6 +1979,8 @@ static void test_preset_roundtrip(void)
               "print writes the lfo_rate header key");
         check(strstr(coll.buf, "lfo_shape = saw\n") != NULL,
               "print writes the lfo_shape header key");
+        check(strstr(coll.buf, "linear_phase = on\n") != NULL,
+              "print writes the linear_phase header key");
         char *band = strstr(coll.buf, "band = tape_warm");
         check(band && strstr(band, "90.0 0.75\n") != NULL,
               "printed band line ends dyn_rel then lfo");
@@ -1555,6 +2004,8 @@ static void test_preset_roundtrip(void)
     if (!ok) return;
     check(q.slope == 48, "slope round-trips through preset save/parse");
     check(q.stereo == HS_STEREO_MS, "stereo round-trips through preset save/parse");
+    check(q.linear_phase == HS_LINEAR_PHASE_ON,
+          "linear_phase round-trips through preset save/parse");
     check(fabsf(q.lfo_rate - 2.5f) < 0.01f && q.lfo_shape == HS_LFO_SAW,
           "lfo_rate/lfo_shape round-trip through preset save/parse");
     check(fabsf(q.band[0].lfo - 0.75f) < 0.01f && fabsf(q.band[1].lfo + 0.5f) < 0.01f,
@@ -1590,6 +2041,8 @@ static void test_preset_roundtrip(void)
           "preset files without slope parse as 24 dB/oct");
     check(ok && old.stereo == HS_STEREO_LR,
           "preset files without stereo parse as lr");
+    check(ok && old.linear_phase == HS_LINEAR_PHASE_OFF,
+          "preset files without linear_phase parse as off");
     check(ok && old.lfo_rate == 1.0f && old.lfo_shape == HS_LFO_SINE &&
           old.band[0].lfo == 0.0f,
           "preset files without lfo keys parse as 1.0 Hz sine, lfo 0");
@@ -1628,6 +2081,37 @@ static void test_preset_roundtrip(void)
     bad_stereo.stereo = 99;
     hs_preset_clamp(&bad_stereo);
     check(bad_stereo.stereo == HS_STEREO_LR, "invalid stereo clamps to lr");
+    HsPreset bad_lin = old;
+    bad_lin.linear_phase = 99;
+    hs_preset_clamp(&bad_lin);
+    check(bad_lin.linear_phase == HS_LINEAR_PHASE_OFF,
+          "invalid linear_phase clamps to off");
+    bad_lin.linear_phase = HS_LINEAR_PHASE_ON;
+    hs_preset_clamp(&bad_lin);
+    check(bad_lin.linear_phase == HS_LINEAR_PHASE_ON,
+          "linear_phase on survives clamp");
+    /* explicit off parses like a missing key */
+    f = fopen(path, "w");
+    if (f) {
+        fputs("linear_phase = off\nband = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0\n", f);
+        fclose(f);
+    }
+    HsPreset expl_lin;
+    ok = hs_preset_parse_file(path, &expl_lin, err, sizeof(err)) == 0;
+    remove(path);
+    check(ok && expl_lin.linear_phase == HS_LINEAR_PHASE_OFF,
+          "explicit linear_phase = off parses as off");
+    /* an unknown linear_phase value in the file parses as off */
+    f = fopen(path, "w");
+    if (f) {
+        fputs("linear_phase = perhaps\nband = tube_clean 5.0 0.75 1.5 0.0 1.0 0.0 -1.0\n", f);
+        fclose(f);
+    }
+    HsPreset bogus_lin;
+    ok = hs_preset_parse_file(path, &bogus_lin, err, sizeof(err)) == 0;
+    remove(path);
+    check(ok && bogus_lin.linear_phase == HS_LINEAR_PHASE_OFF,
+          "unknown linear_phase value parses as off");
     /* an unknown stereo value in the file parses as lr, like slope */
     f = fopen(path, "w");
     if (f) {
@@ -1654,6 +2138,7 @@ int main(void)
 {
     printf("== crossover\n");   test_crossover();
     printf("== slopes\n");      test_slopes();
+    printf("== linear-phase\n"); test_linear_phase();
     printf("== mid/side\n");    test_mid_side();
     printf("== latency\n");     test_latency();
     printf("== styles\n");      test_styles();
