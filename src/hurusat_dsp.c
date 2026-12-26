@@ -750,6 +750,28 @@ void hs_apply(HsState *s, const HsPreset *in)
          * into the new tree. */
         memset(s->bch, 0, sizeof(s->bch));
     }
+    {
+        /* A bands change stops per-band state from advancing for the bands
+         * that become inactive; their delay line, shaper, filters and
+         * envelopes keep whatever they last held. Re-activating one
+         * without clearing it replays that old audio (measured: a 0.38
+         * peak burst out of silence on a live 1 -> 4 switch). Clear the
+         * bands on the changed side of the switch; bands active in both
+         * topologies keep running undisturbed. */
+        int old_nb = s->cur.bands, new_nb = p.bands;
+        int first = old_nb < new_nb ? old_nb : new_nb;
+        int last = old_nb < new_nb ? new_nb : old_nb;
+        for (int b = first; b < last && b < HS_MAX_BANDS; ++b)
+            memset(&s->bch[b], 0, sizeof(s->bch[b]));
+        /* splits k >= nb-1 are inactive too: their crossover sections and
+         * alignment allpasses are frozen on a bands change */
+        for (int sp = first - 1; sp < last - 1 && sp < HS_MAX_SPLITS; ++sp) {
+            if (sp < 0) continue;
+            memset(s->xlp[sp], 0, sizeof(s->xlp[sp]));
+            memset(s->xhp[sp], 0, sizeof(s->xhp[sp]));
+            memset(s->ap[sp], 0, sizeof(s->ap[sp]));
+        }
+    }
     s->cur = p;
     s->lfo_pos = 0; /* hs_apply restarts the LFO at phase 0 */
     s->lfo_phase = 0.0;
