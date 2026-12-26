@@ -40,7 +40,7 @@ qt_add_executable(hurusat-gui src/gui/main.cpp)
 target_link_libraries(hurusat-gui PRIVATE hurusat_gui_core)
 target_compile_definitions(hurusat-gui PRIVATE HURUSAT_GUI_VERSION="${PROJECT_VERSION}")
 
-set(qml_files Main.qml SatCanvas.qml BandPanel.qml Knob.qml)
+set(qml_files Main.qml SatCanvas.qml BandPanel.qml Knob.qml SelectorKnob.qml)
 set(qml_sources "")
 foreach(qml IN LISTS qml_files)
   set_source_files_properties(src/gui/${qml} PROPERTIES QT_RESOURCE_ALIAS ${qml})

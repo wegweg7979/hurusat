@@ -61,6 +61,8 @@ static void usage(FILE *out)
         "  --slope N          crossover slope 12, 24 or 48 dB/oct (default 24)\n"
         "  --stereo MODE      lr (default) or ms (mid/side: chain runs on M=(L+R)/2, S=(L-R)/2)\n"
         "  --linear-phase MODE on (zero-phase FIR crossover; adds latency) or off (default)\n"
+        "  --band N           band index the per-band options below target (default 0);\n"
+        "                     place it before them, e.g. --band 2 --drive 20 --ef 0.5\n"
         "  --solo N           solo band N (-1 none)\n"
         "  --rate HZ          sample rate for --raw / decode (default 48000)\n"
         "  --raw              raw f32le stereo on stdin -> stdout\n"
@@ -277,32 +279,33 @@ int main(int argc, char *argv[])
         }
     }
 
+    int band_idx = 0; /* --band N: target of the per-band options (default band 0) */
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--preset") || !strcmp(argv[i], "--config")) { i++; continue; }
         if (!strcmp(argv[i], "--style") && i + 1 < argc) {
             int s = hs_style_from_name(argv[++i]);
             if (s < 0) { fprintf(stderr, "hurusat: unknown style\n"); return 2; }
-            p.band[0].style = s;
+            p.band[band_idx].style = s;
         } else if (!strcmp(argv[i], "--drive") && i + 1 < argc) {
-            p.band[0].drive_db = (float)atof(argv[++i]);
+            p.band[band_idx].drive_db = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--mix") && i + 1 < argc) {
-            p.band[0].mix = (float)atof(argv[++i]);
+            p.band[band_idx].mix = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--level") && i + 1 < argc) {
-            p.band[0].level_db = (float)atof(argv[++i]);
+            p.band[band_idx].level_db = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--feedback") && i + 1 < argc) {
-            p.band[0].feedback = (float)atof(argv[++i]);
+            p.band[band_idx].feedback = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--fb-freq") && i + 1 < argc) {
-            p.band[0].fb_freq_hz = (float)atof(argv[++i]);
+            p.band[band_idx].fb_freq_hz = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--dynamics") && i + 1 < argc) {
-            p.band[0].dyn = (float)atof(argv[++i]);
+            p.band[band_idx].dyn = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--dyn-thresh") && i + 1 < argc) {
-            p.band[0].dyn_thresh_db = (float)atof(argv[++i]);
+            p.band[band_idx].dyn_thresh_db = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--dyn-att") && i + 1 < argc) {
-            p.band[0].dyn_attack_ms = (float)atof(argv[++i]);
+            p.band[band_idx].dyn_attack_ms = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--dyn-rel") && i + 1 < argc) {
-            p.band[0].dyn_release_ms = (float)atof(argv[++i]);
+            p.band[band_idx].dyn_release_ms = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--lfo") && i + 1 < argc) {
-            p.band[0].lfo = (float)atof(argv[++i]);
+            p.band[band_idx].lfo = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--lfo-rate") && i + 1 < argc) {
             p.lfo_rate = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--lfo-shape") && i + 1 < argc) {
@@ -312,17 +315,31 @@ int main(int argc, char *argv[])
                         : !strcmp(s, "square") ? HS_LFO_SQUARE
                                                : HS_LFO_SINE;
         } else if (!strcmp(argv[i], "--ef") && i + 1 < argc) {
-            p.band[0].ef = (float)atof(argv[++i]);
+            p.band[band_idx].ef = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--ef-attack") && i + 1 < argc) {
             p.ef_attack_ms = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--ef-release") && i + 1 < argc) {
             p.ef_release_ms = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--lfo-mix") && i + 1 < argc) {
-            p.band[0].lfo_mix = (float)atof(argv[++i]);
+            p.band[band_idx].lfo_mix = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--ef-mix") && i + 1 < argc) {
-            p.band[0].ef_mix = (float)atof(argv[++i]);
+            p.band[band_idx].ef_mix = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--output") && i + 1 < argc) {
             p.output_db = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--band") && i + 1 < argc) {
+            const char *bv2 = argv[++i];
+            char *bend2 = NULL;
+            long bn = strtol(bv2, &bend2, 10);
+            if (!bend2 || *bend2 != '\0' || bn < 0 || bn >= HS_MAX_BANDS) {
+                fprintf(stderr, "hurusat: invalid --band '%s' (0..%d)\n", bv2, HS_MAX_BANDS - 1);
+                return 2;
+            }
+            band_idx = (int)bn;
+            if (band_idx >= p.bands) {
+                fprintf(stderr, "hurusat: --band %d out of range for %d band(s) (use --bands %d first)\n",
+                        band_idx, p.bands, band_idx + 1);
+                return 2;
+            }
         } else if (!strcmp(argv[i], "--solo") && i + 1 < argc) {
             const char *sv = argv[++i];
             char *send = NULL;
@@ -347,10 +364,10 @@ int main(int argc, char *argv[])
         } else if (!strcmp(argv[i], "--tone") && i + 1 < argc) {
             float t[4] = {0};
             int n = parse_floats(argv[++i], t, 4);
-            if (n >= 1) p.band[0].bass_db = t[0];
-            if (n >= 2) p.band[0].mid_db = t[1];
-            if (n >= 3) p.band[0].treble_db = t[2];
-            if (n >= 4) p.band[0].pres_db = t[3];
+            if (n >= 1) p.band[band_idx].bass_db = t[0];
+            if (n >= 2) p.band[band_idx].mid_db = t[1];
+            if (n >= 3) p.band[band_idx].treble_db = t[2];
+            if (n >= 4) p.band[band_idx].pres_db = t[3];
         } else if (!strcmp(argv[i], "--cross") && i + 1 < argc) {
             float c[HS_MAX_SPLITS];
             int n = parse_floats(argv[++i], c, HS_MAX_SPLITS);

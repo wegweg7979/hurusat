@@ -452,7 +452,15 @@ hurusat-gui --source song.wav --play
 - **Band panel**: style combo (12 styles with descriptions), knobs for drive,
   mix %, bass/mid/treble/presence, level; solo and remove.
 - **Header**: preset popup (load/save `.sat`), undo/redo, + band (up to 6),
-  HQ buttons 1×/2×/4×/8×, output slider (−24..+12 dB).
+  modulation popup toggle, HQ buttons 1×/2×/4×/8×, output slider (−24..+12 dB).
+- **Modulation popup** (`model ▾` sibling, Esc or the button closes it): the
+  modulation matrix — global LFO shape (sine/tri/saw/square), LFO rate
+  (0.05–20 Hz, log knob), EF attack/release (log knobs), and the selected
+  band's four amounts — LFO → drive, EF → drive, LFO → mix, EF → mix —
+  each −100..+100 % (the knob reads `0` at rest; double-click an amount
+  knob, or the rate knob, to return it to 0 / 1 Hz). Click a band on the
+  canvas to edit a different band. Every edit goes through the shared
+  mmap and the undo history.
 - **Footer**: chain on/off button (`hurusat-ctl`), play/stop, "open file…"
   (audio files decoded by ffmpeg, looped), source name, engine state, in/out
   levels, status line. Play is blocked while the PipeWire chain is enabled.
@@ -503,6 +511,11 @@ The `stereo` line is optional likewise: files without it (or with an unknown
 value) load as `lr`, and `hs_preset_print` always writes it. The
 `linear_phase` line is optional too: files without it (or with any value
 other than `on`) load as `off`, and `hs_preset_print` always writes it.
+
+Bundled presets: `warm`, `crunch`, `full`, `growl`, `mangle`, `tape`, and
+`pulse` — the modulation-matrix demo (LFO → mix on the low band, EF → drive
++ EF → mix on the mid band, LFO → drive on the top band; open the window's
+modulation popup and click a band to see its amounts).
 
 CLI overrides apply to band 0: `--style --drive --mix --tone b,m,t,p --level
 --feedback --fb-freq --dynamics --dyn-thresh --dyn-att --dyn-rel --lfo --ef

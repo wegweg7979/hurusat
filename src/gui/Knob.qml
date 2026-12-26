@@ -15,8 +15,11 @@ Item {
     property string unit: ""
     property bool enabledFlag: true
     property bool editable: true
+    /* optional readout override; empty shows the numeric value */
+    property string valueText: ""
 
     signal edited(real value)
+    signal resetRequested()
 
     implicitWidth: 118
     implicitHeight: 104
@@ -104,9 +107,11 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         y: 82
         width: parent.width
-        text: ((knob.logScale && knob.to >= 1000 && knob.value >= 1000)
+        text: knob.valueText !== ""
+              ? knob.valueText
+              : (((knob.logScale && knob.to >= 1000 && knob.value >= 1000)
                ? (knob.value / 1000).toFixed(2) + " k"
-               : knob.value.toFixed(knob.decimals)) + (knob.unit !== "" ? " " + knob.unit : "")
+               : knob.value.toFixed(knob.decimals)) + (knob.unit !== "" ? " " + knob.unit : ""))
         horizontalAlignment: Text.AlignHCenter
         font.family: "monospace"
         font.pixelSize: 11
@@ -133,6 +138,9 @@ Item {
             const f = Math.max(0, Math.min(1, pressF + (pressY - mouse.y) / 150))
             const v = knob.snap(knob.fromFraction(f))
             if (v !== knob.value) knob.edited(v)
+        }
+        onDoubleClicked: {
+            if (knob.enabledFlag && knob.editable) knob.resetRequested()
         }
         onWheel: function(wheel) {
             const step = wheel.angleDelta.y > 0 ? 1 : -1

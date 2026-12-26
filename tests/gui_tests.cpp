@@ -6,6 +6,8 @@
 #include <QTemporaryDir>
 #include <QFileInfo>
 
+#include <QtGlobal>
+
 #include "hurusat_shared.h"
 #include "satmodel.h"
 
@@ -21,6 +23,7 @@ private slots:
     void undoRedo();
     void editGrouping();
     void presetRoundTrip();
+    void modControls();
     void sharedRoundTrip();
     void engineTestSource();
     void engineFileSource();
@@ -289,6 +292,79 @@ void GuiTests::presetRoundTrip()
     QVERIFY(qAbs(sat.rawPreset().band[1].drive_db - 22.0f) < 0.05f);
     QVERIFY(qAbs(sat.rawPreset().band[1].bass_db + 4.5f) < 0.05f);
     QVERIFY(qAbs(sat.rawPreset().output_db + 2.0f) < 0.05f);
+}
+
+void GuiTests::modControls()
+{
+    SatModel sat;
+    sat.setRawPreset(threeBands());
+    // defaults after the three-band fixture (hs_preset_default values)
+    QVERIFY(qAbs(sat.lfoRate() - 1.0) < 0.001);
+    QCOMPARE(sat.lfoShape(), HS_LFO_SINE);
+    QVERIFY(qAbs(sat.efAttackMs() - 10.0) < 0.001);
+    QVERIFY(qAbs(sat.efReleaseMs() - 150.0) < 0.001);
+
+    // per-band matrix amounts through setBandValue on band 1, clamps applied
+    sat.setBandValue(1, "lfo", 0.4);
+    sat.setBandValue(1, "ef", -0.3);
+    sat.setBandValue(1, "lfo_mix", 5.0);
+    sat.setBandValue(1, "ef_mix", -5.0);
+    QVERIFY(qAbs(sat.rawPreset().band[1].lfo - 0.4f) < 0.001f);
+    QVERIFY(qAbs(sat.rawPreset().band[1].ef + 0.3f) < 0.001f);
+    QCOMPARE(sat.rawPreset().band[1].lfo_mix, 1.0f);
+    QCOMPARE(sat.rawPreset().band[1].ef_mix, -1.0f);
+    // the selected-band map carries them (band 1 selected below)
+    sat.setSelected(1);
+    QVERIFY(qAbs(sat.selectedBand().value("lfo").toDouble() - 0.4) < 0.001);
+    QVERIFY(qAbs(sat.selectedBand().value("ef_mix").toDouble() + 1.0) < 0.001);
+    // band 0 untouched
+    QVERIFY(qAbs(sat.rawPreset().band[0].lfo) < 0.001f);
+
+    // globals: set + clamp (finite out-of-range clamps; invalid shape ignored)
+    sat.setLfoRate(2.75);
+    QVERIFY(qAbs(sat.lfoRate() - 2.75) < 0.001);
+    sat.setLfoRate(99.0);
+    QVERIFY(qAbs(sat.lfoRate() - 20.0) < 0.001);
+    sat.setLfoShape(HS_LFO_SQUARE);
+    QCOMPARE(sat.lfoShape(), HS_LFO_SQUARE);
+    sat.setLfoShape(7);
+    QCOMPARE(sat.lfoShape(), HS_LFO_SQUARE);  // invalid ignored, not clamped
+    sat.setEfAttackMs(25.0);
+    QVERIFY(qAbs(sat.efAttackMs() - 25.0) < 0.001);
+    sat.setEfAttackMs(0.01);
+    QVERIFY(qAbs(sat.efAttackMs() - 0.5) < 0.001);
+    sat.setEfReleaseMs(99999.0);
+    QVERIFY(qAbs(sat.efReleaseMs() - 2000.0) < 0.001);
+    sat.setLfoRate(qQNaN());
+    QVERIFY(qAbs(sat.lfoRate() - 20.0) < 0.001);  // NaN ignored
+
+    // undoable: each setter is its own step (grouped edits collapse)
+    sat.undo();
+    QVERIFY(qAbs(sat.lfoRate() - 20.0) < 0.001);
+    sat.undo();
+    QVERIFY(qAbs(sat.efAttackMs() - 25.0) < 0.001);
+    sat.beginEdit();
+    sat.setLfoRate(3.0);
+    sat.setEfReleaseMs(300.0);
+    sat.endEdit();
+    QVERIFY(qAbs(sat.lfoRate() - 3.0) < 0.001);
+    sat.undo();
+    QVERIFY(qAbs(sat.lfoRate() - 20.0) < 0.001);
+    QVERIFY(qAbs(sat.efReleaseMs() - 150.0) < 0.001);  // pre-edit value: 99999 clamped to 2000 was undone earlier
+    sat.redo();
+    QVERIFY(qAbs(sat.lfoRate() - 3.0) < 0.001);
+
+    // shared file carries the globals and the band-1 amounts
+    HsShared *sh = sat.shared();
+    QVERIFY(sh);
+    HsPreset got;
+    QVERIFY(hs_shared_read_params(sh, &got));
+    QVERIFY(qAbs(got.lfo_rate - 3.0f) < 0.001f);
+    QCOMPARE(got.lfo_shape, HS_LFO_SQUARE);
+    QVERIFY(qAbs(got.ef_attack_ms - 25.0f) < 0.001f);
+    QVERIFY(qAbs(got.ef_release_ms - 300.0f) < 0.001f);
+    QVERIFY(qAbs(got.band[1].lfo - 0.4f) < 0.001f);
+    QVERIFY(qAbs(got.band[1].ef_mix + 1.0f) < 0.001f);
 }
 
 void GuiTests::sharedRoundTrip()

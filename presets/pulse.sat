@@ -1,0 +1,19 @@
+# pulse: the modulation matrix, audible
+# 3 bands. LFO (0.35 Hz triangle) pushes the low band's mix in and out
+# (lfo_mix) and the top band's drive (lfo); the envelope follower (fast
+# attack, 400 ms release) drives the mid band harder on loud material
+# (ef -> drive) and opens its mix on peaks (ef_mix). Open the mod panel
+# in the window and click a band to see its four amounts.
+oversample = 4
+slope = 24
+stereo = lr
+linear_phase = off
+lfo_rate = 0.35
+lfo_shape = tri
+ef_attack_ms = 5.0
+ef_release_ms = 400.0
+output = 0.0
+cross = 200 2500
+band = tube_clean 8.0 0.75 0.0 0.0 0.0 0.0 0.0 0.0 1200 0.00 -24.0 5.0 120.0 0.00 0.00 0.65 0.00
+band = tape_warm 6.0 0.60 0.0 0.5 0.0 1.0 -1.0 0.0 1200 0.00 -24.0 5.0 120.0 0.00 0.70 0.00 0.35
+band = tube_juicy 7.0 0.65 0.0 0.0 1.5 2.0 -1.5 0.0 1200 0.00 -24.0 5.0 120.0 0.45 0.00 0.00 0.00

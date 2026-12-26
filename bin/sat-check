@@ -141,6 +141,24 @@ for opt_bad in "--bands 7" "--bands x" "--bands 0" "--oversample 3" \
 done
 echo "ok  invalid discrete --bands/--oversample/--slope/--solo/--rate are rejected (exit 2)"
 
+# --band N retargets the per-band options (default band 0); option order
+# matters: raise --bands first so the new bands exist to target
+./hurusat --print-config --preset warm --band 2 --ef 0.5 --drive 20 > "$tmp/band2.txt"
+grep -q '^band = tape_warm 20\.0 .* 0\.50 0\.00 0\.00$' "$tmp/band2.txt" \
+    || { echo "FAIL: --band 2 --ef/--drive did not land on band 2:"; cat "$tmp/band2.txt"; exit 1; }
+./hurusat --print-config --bands 3 --band 2 --ef 0.5 > "$tmp/band2b.txt"
+grep -q '^band = .* 0\.00 0\.50 0\.00 0\.00$' "$tmp/band2b.txt" \
+    || { echo "FAIL: --bands 3 --band 2 --ef did not land on band 2:"; cat "$tmp/band2b.txt"; exit 1; }
+if ./hurusat --print-config --band 4 >/dev/null 2>&1; then
+    echo "FAIL: --band 4 was accepted for a 1-band preset"; exit 1
+fi
+for opt_bad in "--band x" "--band 6"; do
+    if ./hurusat --print-config $opt_bad >/dev/null 2>&1; then
+        echo "FAIL: $opt_bad was accepted"; exit 1
+    fi
+done
+echo "ok  --band N targets per-band options; out-of-range/invalid --band rejected (exit 2)"
+
 echo "== CLI raw: preset 'full' adds distortion to a 1 kHz tone"
 python3 - "$tmp" <<'PY'
 import math, sys, array

@@ -87,6 +87,24 @@ ApplicationWindow {
                         onClicked: if (sat.bandCount < sat.maxBands) sat.addBand() }
                 }
 
+                Rectangle {
+                    id: modButton
+                    objectName: "modButton"
+                    width: 72; height: 30; radius: 4
+                    color: modPopup.visible ? theme.accent : theme.lighterBackground
+                    Text {
+                        anchors.centerIn: parent
+                        text: "mod ▾"
+                        font.family: theme.fontFamily; font.pixelSize: 11
+                        color: modPopup.visible ? theme.darkBackground : theme.foreground
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: modPopup.visible = !modPopup.visible
+                    }
+                }
+
                 Item { Layout.fillWidth: true }
 
                 Text { text: sat.bandCount + "/" + sat.maxBands + " bands"
@@ -373,6 +391,135 @@ Text { anchors.centerIn: parent; text: "save"; font.family: theme.fontFamily; fo
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // ---------------- modulation popup (matrix, not on the band face) -------
+    // The modulation matrix: a global LFO and a per-band envelope follower,
+    // each able to modulate a band's drive (+/-12 dB) and its dry/wet mix,
+    // set per band here for the selected band. Double-click a band amount
+    // knob (or the RATE knob) to return it to 0 / 1 Hz.
+    Popup {
+        id: modPopup
+        objectName: "modPopup"
+        closePolicy: Popup.CloseOnEscape
+        x: 20
+        y: 58
+        width: Math.min(win.width - 40, 1040)
+        padding: 10
+        background: Rectangle {
+            color: theme.darkBackground
+            border.color: theme.muted
+            radius: 4
+        }
+        contentItem: ColumnLayout {
+            spacing: 6
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Text {
+                    text: "MODULATION"
+                    font.family: theme.fontFamily; font.pixelSize: 11
+                    font.letterSpacing: 1.4; color: theme.muted
+                }
+                Text {
+                    text: "band " + (sat.selected + 1) + " of " + sat.bandCount
+                          + "  ·  amounts are −1..+1 (×12 dB drive, ×1.0 mix)"
+                    font.family: theme.fontFamily; font.pixelSize: 11; color: theme.muted
+                }
+                Item { Layout.fillWidth: true }
+                Text {
+                    text: "double-click an amount knob to zero it"
+                    elide: Text.ElideRight
+                    font.family: theme.fontFamily; font.pixelSize: 10; color: theme.muted
+                }
+            }
+            RowLayout {
+                spacing: 4
+                SelectorKnob {
+                    objectName: "lfoShapeSelector"
+                    options: ["SINE", "TRI", "SAW", "SQUARE"]
+                    currentIndex: sat.lfoShape
+                    label: "LFO SHAPE"
+                    onSelected: function(i) { sat.setLfoShape(i) }
+                }
+                Knob {
+                    objectName: "lfoRateKnob"
+                    label: "LFO RATE"
+                    from: 0.05; to: 20; logScale: true; decimals: 2
+                    unit: "Hz"
+                    value: sat.lfoRate
+                    valueText: Math.abs(sat.lfoRate - 1.0) < 0.001 ? "1.00 Hz" : ""
+                    onEdited: function(v) { sat.setLfoRate(v) }
+                    onResetRequested: sat.setLfoRate(1.0)
+                }
+                Knob {
+                    objectName: "efAttackKnob"
+                    label: "EF ATTACK"
+                    from: 0.5; to: 100; logScale: true; decimals: 1
+                    unit: "ms"
+                    value: sat.efAttackMs
+                    valueText: Math.abs(sat.efAttackMs - 10.0) < 0.01 ? "10.0 ms" : ""
+                    onEdited: function(v) { sat.setEfAttackMs(v) }
+                    onResetRequested: sat.setEfAttackMs(10.0)
+                }
+                Knob {
+                    objectName: "efReleaseKnob"
+                    label: "EF RELEASE"
+                    from: 1; to: 2000; logScale: true; decimals: 0
+                    unit: "ms"
+                    value: sat.efReleaseMs
+                    valueText: Math.abs(sat.efReleaseMs - 150.0) < 0.5 ? "150 ms" : ""
+                    onEdited: function(v) { sat.setEfReleaseMs(v) }
+                    onResetRequested: sat.setEfReleaseMs(150.0)
+                }
+                Rectangle { width: 1; Layout.preferredHeight: 100; Layout.alignment: Qt.AlignVCenter; color: theme.muted; opacity: 0.5 }
+
+                Knob {
+                    objectName: "lfoAmtKnob"
+                    label: "LFO → DRIVE"
+                    from: -100; to: 100; decimals: 0
+                    value: sat.selectedBand["lfo"] !== undefined ? sat.selectedBand["lfo"] * 100 : 0
+                    valueText: (sat.selectedBand["lfo"] !== undefined && Math.abs(sat.selectedBand["lfo"]) < 0.005) ? "0" : ""
+                    onEdited: function(v) { sat.setBandValue(sat.selected, "lfo", v / 100) }
+                    onResetRequested: sat.setBandValue(sat.selected, "lfo", 0)
+                }
+                Knob {
+                    objectName: "efAmtKnob"
+                    label: "EF → DRIVE"
+                    from: -100; to: 100; decimals: 0
+                    value: sat.selectedBand["ef"] !== undefined ? sat.selectedBand["ef"] * 100 : 0
+                    valueText: (sat.selectedBand["ef"] !== undefined && Math.abs(sat.selectedBand["ef"]) < 0.005) ? "0" : ""
+                    onEdited: function(v) { sat.setBandValue(sat.selected, "ef", v / 100) }
+                    onResetRequested: sat.setBandValue(sat.selected, "ef", 0)
+                }
+                Knob {
+                    objectName: "lfoMixAmtKnob"
+                    label: "LFO → MIX"
+                    from: -100; to: 100; decimals: 0
+                    value: sat.selectedBand["lfo_mix"] !== undefined ? sat.selectedBand["lfo_mix"] * 100 : 0
+                    valueText: (sat.selectedBand["lfo_mix"] !== undefined && Math.abs(sat.selectedBand["lfo_mix"]) < 0.005) ? "0" : ""
+                    onEdited: function(v) { sat.setBandValue(sat.selected, "lfo_mix", v / 100) }
+                    onResetRequested: sat.setBandValue(sat.selected, "lfo_mix", 0)
+                }
+                Knob {
+                    objectName: "efMixAmtKnob"
+                    label: "EF → MIX"
+                    from: -100; to: 100; decimals: 0
+                    value: sat.selectedBand["ef_mix"] !== undefined ? sat.selectedBand["ef_mix"] * 100 : 0
+                    valueText: (sat.selectedBand["ef_mix"] !== undefined && Math.abs(sat.selectedBand["ef_mix"]) < 0.005) ? "0" : ""
+                    onEdited: function(v) { sat.setBandValue(sat.selected, "ef_mix", v / 100) }
+                    onResetRequested: sat.setBandValue(sat.selected, "ef_mix", 0)
+                }
+                Item { Layout.fillWidth: true }
+            }
+            Text {
+                text: "The LFO runs globally at its rate/shape; the envelope follower tracks each band's input level (attack/release above). "
+                      + "Negative amounts invert the source. Click a band on the canvas to edit a different band's amounts."
+                font.family: theme.fontFamily; font.pixelSize: 10; color: theme.muted
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
             }
         }
     }

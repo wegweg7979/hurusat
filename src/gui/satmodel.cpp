@@ -377,6 +377,49 @@ void SatModel::setOutput(double db)
     commit(true);
 }
 
+/* ---- modulation globals (the window's MOD panel) -------------------------
+ * Same snap/commit pattern as the other controls: the clamp in commit()
+ * applies the ranges (lfo_rate 0.05..20 Hz, ef attack 0.5..100 ms, release
+ * 1..2000 ms, shape sine..square). Out-of-range values are dropped here
+ * rather than clamped, so a bad call never writes a different preset. */
+
+void SatModel::setLfoRate(double hz)
+{
+    if (!std::isfinite(hz) || (float)hz == m_p.lfo_rate) return;
+    snap();
+    m_p.lfo_rate = (float)hz;
+    m_loadedPreset.clear();
+    commit(true);
+}
+
+void SatModel::setLfoShape(int shape)
+{
+    if (shape < HS_LFO_SINE || shape > HS_LFO_SQUARE) return;
+    if (m_p.lfo_shape == shape) return;
+    snap();
+    m_p.lfo_shape = shape;
+    m_loadedPreset.clear();
+    commit(true);
+}
+
+void SatModel::setEfAttackMs(double ms)
+{
+    if (!std::isfinite(ms) || (float)ms == m_p.ef_attack_ms) return;
+    snap();
+    m_p.ef_attack_ms = (float)ms;
+    m_loadedPreset.clear();
+    commit(true);
+}
+
+void SatModel::setEfReleaseMs(double ms)
+{
+    if (!std::isfinite(ms) || (float)ms == m_p.ef_release_ms) return;
+    snap();
+    m_p.ef_release_ms = (float)ms;
+    m_loadedPreset.clear();
+    commit(true);
+}
+
 void SatModel::loadPreset(const QString &name)
 {
     char path[600];

@@ -33,6 +33,7 @@ private slots:
     void clickSelectsBand();
     void dragMovesCrossover();
     void devicePickersFollowModel();
+    void modPanelEditsModel();
     void rackedLocksPickers();
 };
 
@@ -218,6 +219,110 @@ void QmlWiringTests::devicePickersFollowModel()
     QTRY_COMPARE_WITH_TIMEOUT(inPicker->property("currentIndex").toInt(), sat.inputIndex(), 4000);
 
     qputenv("PATH", oldPath);
+}
+
+static void clickItem(QQuickWindow *window, QQuickItem *item)
+{
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                      item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint());
+    QTest::qWait(80);
+}
+
+// The MOD button opens the modulation popup; its selectors and knobs drive
+// the model: global LFO rate/shape and EF attack/release, and the selected
+// band's four matrix amounts (double-click returns an amount to 0).
+void QmlWiringTests::modPanelEditsModel()
+{
+    QTemporaryDir tmp;
+    qputenv("XDG_CONFIG_HOME", (tmp.path() + "/config").toUtf8());
+    qputenv("XDG_RUNTIME_DIR", tmp.path().toUtf8());
+    qunsetenv("HURUSAT_SHARED");
+
+    SatModel sat;
+    HsPreset p;
+    hs_preset_default(&p);
+    p.bands = 3;
+    p.cross_hz[0] = 400.0f;
+    p.cross_hz[1] = 1500.0f;
+    sat.setRawPreset(p);
+    sat.setSelected(1);
+
+    Theme theme(QStringLiteral("/nonexistent"));
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+    engine.rootContext()->setContextProperty(QStringLiteral("sat"), &sat);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(HURUSAT_SOURCE_DIR "/src/gui/Main.qml")));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "Main.qml failed to load");
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    QVERIFY(window);
+    window->resize(1160, 820);
+    window->show();
+    QTest::qWait(400);
+
+    QQuickItem *root = window->contentItem();
+    QQuickItem *modButton = findByName(root, QStringLiteral("modButton"));
+    QVERIFY2(modButton, "modButton not found");
+    clickItem(window, modButton);
+    QTest::qWait(150);
+
+    QQuickItem *shape3 = findByName(root, QStringLiteral("lfoShapeSelectorOption3"));
+    QQuickItem *rateKnob = findByName(root, QStringLiteral("lfoRateKnob"));
+    QQuickItem *efKnob = findByName(root, QStringLiteral("efAmtKnob"));
+    QQuickItem *lfoMixKnob = findByName(root, QStringLiteral("lfoMixAmtKnob"));
+    QVERIFY2(shape3 && rateKnob && efKnob && lfoMixKnob, "mod panel controls not found");
+
+    // shape selector: SQUARE is option 3
+    clickItem(window, shape3);
+    QCOMPARE(sat.lfoShape(), HS_LFO_SQUARE);
+
+    // drag the selected band's EF -> DRIVE amount up from 0
+    {
+        const QPointF pnt = efKnob->mapToScene(QPointF(efKnob->width() / 2, 40));
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, pnt.toPoint());
+        QTest::qWait(40);
+        QTest::mouseMove(window, QPoint((int)pnt.x(), (int)pnt.y() - 30));
+        QTest::qWait(80);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier,
+                            QPoint((int)pnt.x(), (int)pnt.y() - 30));
+        QTest::qWait(120);
+    }
+    QVERIFY2(sat.rawPreset().band[1].ef > 0.1f,
+             qPrintable(QStringLiteral("ef drag did not move band 1 ef: %1")
+                            .arg(sat.rawPreset().band[1].ef)));
+    QVERIFY(qAbs(sat.rawPreset().band[0].ef) < 0.001f);
+
+    // double-click returns the amount to 0
+    {
+        const QPointF pnt = efKnob->mapToScene(QPointF(efKnob->width() / 2, 40));
+        QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, pnt.toPoint());
+        QTest::qWait(150);
+    }
+    QVERIFY2(qAbs(sat.rawPreset().band[1].ef) < 0.001f,
+             qPrintable(QStringLiteral("ef double-click did not reset: %1")
+                            .arg(sat.rawPreset().band[1].ef)));
+
+    // drag LFO RATE up from 1 Hz
+    {
+        const QPointF pnt = rateKnob->mapToScene(QPointF(rateKnob->width() / 2, 40));
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, pnt.toPoint());
+        QTest::qWait(40);
+        QTest::mouseMove(window, QPoint((int)pnt.x(), (int)pnt.y() - 30));
+        QTest::qWait(80);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier,
+                            QPoint((int)pnt.x(), (int)pnt.y() - 30));
+        QTest::qWait(120);
+    }
+    QVERIFY2(sat.lfoRate() > 2.0,
+             qPrintable(QStringLiteral("rate drag did not move lfoRate: %1").arg(sat.lfoRate())));
+    HsPreset got;
+    QVERIFY(hs_shared_read_params(sat.shared(), &got));
+    QVERIFY(qAbs(got.lfo_rate - sat.lfoRate()) < 0.01f);
+
+    // button closes the popup again (a closed popup hides its subtree from
+    // findByName, so check a knob inside it instead)
+    clickItem(window, modButton);
+    QTest::qWait(120);
+    QVERIFY(!efKnob->isVisible());
 }
 
 // While hurusat_sat is a hururack slot (stub `hururack` answering slot 0 on

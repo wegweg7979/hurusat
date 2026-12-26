@@ -28,6 +28,12 @@ class SatModel : public QObject
     Q_PROPERTY(QVariantList cross READ cross NOTIFY paramsChanged)
     Q_PROPERTY(QStringList styleNames READ styleNames CONSTANT)
     Q_PROPERTY(int oversample READ oversample NOTIFY paramsChanged)
+    // modulation-matrix globals (the window's MOD panel; the per-band
+    // amounts ride selectedBand/setBandValue, so no per-band slots here)
+    Q_PROPERTY(double lfoRate READ lfoRate NOTIFY paramsChanged)
+    Q_PROPERTY(int lfoShape READ lfoShape NOTIFY paramsChanged)
+    Q_PROPERTY(double efAttackMs READ efAttackMs NOTIFY paramsChanged)
+    Q_PROPERTY(double efReleaseMs READ efReleaseMs NOTIFY paramsChanged)
     Q_PROPERTY(double outputDb READ outputDb NOTIFY paramsChanged)
     Q_PROPERTY(int solo READ solo NOTIFY paramsChanged)
     Q_PROPERTY(QStringList presets READ presets NOTIFY presetsChanged)
@@ -70,6 +76,10 @@ public:
     QVariantList cross() const;
     QStringList styleNames() const;
     int oversample() const { return m_p.oversample; }
+    double lfoRate() const { return m_p.lfo_rate; }
+    int lfoShape() const { return m_p.lfo_shape; }
+    double efAttackMs() const { return m_p.ef_attack_ms; }
+    double efReleaseMs() const { return m_p.ef_release_ms; }
     double outputDb() const { return m_p.output_db; }
     int solo() const { return m_p.solo; }
     QStringList presets() const;
@@ -125,6 +135,10 @@ public:
     Q_INVOKABLE void setCross(int index, double hz);
     Q_INVOKABLE void toggleSolo(int index);
     Q_INVOKABLE void setOversample(int os);
+    Q_INVOKABLE void setLfoRate(double hz);
+    Q_INVOKABLE void setLfoShape(int shape);
+    Q_INVOKABLE void setEfAttackMs(double ms);
+    Q_INVOKABLE void setEfReleaseMs(double ms);
     Q_INVOKABLE void setOutput(double db);
     Q_INVOKABLE void beginEdit();
     Q_INVOKABLE void endEdit();
